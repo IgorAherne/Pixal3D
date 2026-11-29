@@ -19,6 +19,10 @@ runner's ladder) starts from the same inputs. The parts and the lines of the ref
     tex       the texture latent (p2d:510-551); then the checkpoint a restarted batch resumes from
     finish    both decoders and the hole filling (p2d:574-606); the mesh to the CPU; hooks.finish writes the file
 
+A prop asked for without its texture (PropRequest.textured False) skips `tex`, and its `cond_hr` and `finish` leave
+the texture's share out: the shape alone is decoded and handed over. It writes no checkpoint (a restarted batch
+makes it anew).
+
 The random numbers are the reference's: drawn on the CPU with the reference's shapes, in the reference's order.
 `ss` seeds the generator; `ss`, `lr` and `hr` store its state after their draws under their own key, and the next
 drawing part starts from the stored state. A part never overwrites the state it started from, so a second attempt
@@ -986,7 +990,14 @@ def geometry(prop: PropState) -> str:
     return getattr(prop.req, "geometry", "pixal3d")
 
 
+def textured(prop: PropState) -> bool:
+    """Whether the prop gets its texture (PropRequest.textured; a request from before there was a choice: yes)."""
+    return getattr(prop.req, "textured", True) is not False
+
+
 def applies(part: str, prop: PropState) -> bool:
+    if part == "tex":
+        return textured(prop)
     if part in PIXAL3D_GEOMETRY:
         return geometry(prop) == "pixal3d"
     if part in hi3d.PARTS:
@@ -1366,8 +1377,13 @@ def cond_hr(ctx: PartContext, prop: PropState, mode: str) -> None:
     z1024 = ctx.take(prop, "dino1024")["z"]
     image = proj_cond.image_tensor(source, 1024, ctx.device)
     if geometry(prop) == "hi3d":
-        tex = _torso(proj_cond.cond_tokens(proj_cond.SPECS["tex_1024"], z1024, image, naf, view, coords, grid))
-        ctx.store.put_device(prop.id, "cond_tex", tex)
+        if textured(prop):
+            tex = _torso(proj_cond.cond_tokens(proj_cond.SPECS["tex_1024"], z1024, image, naf, view, coords, grid))
+            ctx.store.put_device(prop.id, "cond_tex", tex)
+        return
+    if not textured(prop):          # the shape's conditioning alone: nothing reads the texture's
+        shape = _torso(proj_cond.cond_tokens(proj_cond.SPECS["shape_1024"], z1024, image, naf, view, coords, grid))
+        ctx.store.put_device(prop.id, "cond_hr", shape)
         return
     together = mode == "normal"
     pair_fn = getattr(proj_cond, "cond_tokens_pair", None)      # a conditioning module without it: the two calls
@@ -1514,7 +1530,8 @@ def finish(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None"
         # minute and leave nothing. Said at once; the ladder lifts the cap when the caller allows a spill.
         raise PropFailed(f"Finishing this shape ({voxels / 1e6:.1f} M voxels) needs about "
                          f"{hopeless:,.0f} MiB of video memory; the card has {room:,} MiB free for it.", "oom")
-    together = mode == "normal" and decoders_fit(voxels, room, chunk)
+    plain = not textured(prop)      # the shape alone: the texture decoder is not loaded for it
+    together = not plain and mode == "normal" and decoders_fit(voxels, room, chunk)
     # The lean form (each level's cache given back at once) where the decode needs it, and on the tight rung
     lean = mode != "normal" or lean_needed(voxels, 2 if together else 1, chunk, room)
     ctx.check()
@@ -1526,6 +1543,9 @@ def finish(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None"
     shape_feats = store.get_small(prop.id, "shape_slat")["feats"].to(device)
     mesh, subs = decode.decode_shape(loader.get("shape_dec"), shape_feats, coords, resolution)
     del shape_feats
+    if plain:
+        del subs, coords
+        return _hand_over_plain(ctx, prop, mesh, resolution, notes, capped)
     parked = park_mesh(mesh, chunk)     # the level-4 form's texture decode without the mesh beside it (PARK_MESH)
     if together:
         loader.trim()
@@ -1553,6 +1573,28 @@ def finish(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None"
     decoded = DecodedMesh(vertices=mesh.vertices.cpu(), faces=mesh.faces.cpu(), coords=tex_coords,
                           attrs=attrs, resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
     del mesh, tex_coords, attrs
+    loader.trim()
+    return _hand_over(ctx, prop, decoded, notes, capped)
+
+
+def _hand_over_plain(ctx: PartContext, prop: PropState, mesh: Any, resolution: int, notes: dict,
+                     capped: bool) -> "FinishSteps | None":
+    """The end of `finish` for a prop without its texture: the decoded shape's holes closed, and the mesh handed
+    over with no texture volume. The steps are counted as a textured prop's, so its bar reads the same."""
+    loader = ctx.loader
+    ctx.emit(Event("step", "finish", prop.id, 1, 3))
+    ctx.check()
+    gone = [name for name in LAZY["finish"] if loader.get(name) is not None and name not in ctx.hold]
+    if gone:
+        loader.drop(*gone)
+    else:
+        loader.trim()
+    ctx.emit(Event("step", "finish", prop.id, 2, 3))
+    _decode().fill_holes(mesh)
+    ctx.emit(Event("step", "finish", prop.id, 3, 3))
+    decoded = DecodedMesh(vertices=mesh.vertices.cpu(), faces=mesh.faces.cpu(), coords=None, attrs=None,
+                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
+    del mesh
     loader.trim()
     return _hand_over(ctx, prop, decoded, notes, capped)
 
@@ -1593,6 +1635,14 @@ def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
     if loader.get("shape_dec") is not None:
         loader.drop("shape_dec")
     ctx.check()
+    if not textured(prop):          # Hi3D's mesh as it is: nothing to decode
+        for step in (1, 2, 3):
+            ctx.emit(Event("step", "finish", prop.id, step, 3))
+        mesh = store.get_large(prop.id, "hi3d_mesh")
+        decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=None, attrs=None,
+                              resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
+        loader.trim()
+        return _hand_over(ctx, prop, decoded, notes, capped)
     _decoder(ctx, "tex_dec", chunk, lean)
     coords = stored["coords"].to(device)
     subs = [sub.to(device) for _, sub in sorted(store.get_small(prop.id, "hi3d_subs").items())]

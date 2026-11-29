@@ -46,6 +46,8 @@ class PropRequest:
     request_hash: str = ""          # the caller's hash of everything that defines the result; "" = never resumed
     payload: Any = None             # the caller's own object, handed back to the hooks untouched
     geometry: str = "pixal3d"       # GEOMETRIES: whose networks make the shape; the texture is Pixal3D's either way
+    textured: bool = True           # False: the shape alone - no texture is sampled or decoded, and hooks.finish
+    #                                 gets a mesh without a texture volume (parts.textured)
 
 
 @dataclass
@@ -60,11 +62,12 @@ class Prepared:
 @dataclass
 class DecodedMesh:
     """The decoded prop as hooks.finish gets it. All four tensors are on the CPU: nothing of the prop is left on
-    the card when the hook starts."""
+    the card when the hook starts. A prop asked for without its texture (PropRequest.textured False) has no
+    texture volume: `coords` and `attrs` are None."""
     vertices: Tensor                # f32 [Vn,3]
     faces: Tensor                   # i32 [F,3]
-    coords: Tensor                  # i32 [N4,3]: the voxels of the texture volume
-    attrs: Tensor                   # f32 [N4,6] in 0..1, laid out as attr_layout says
+    coords: "Tensor | None"         # i32 [N4,3]: the voxels of the texture volume
+    attrs: "Tensor | None"          # f32 [N4,6] in 0..1, laid out as attr_layout says
     resolution: int                 # the resolution used (below the request's when a 1536 prop had too many tokens)
     attr_layout: dict               # {"base_color": slice(0, 3), "metallic": ..., "roughness": ..., "alpha": ...}
 
