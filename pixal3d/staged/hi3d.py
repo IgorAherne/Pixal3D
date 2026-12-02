@@ -12,7 +12,9 @@ runs cond_lr, lr, upsample and hr (parts.applies):
     hi3d_encode  the mesh into TRELLIS.2's shape latent (the encoder paired with the shape decoder Pixal3D ships,
                  downloaded with Hi3D): the texture flow's input and tokens, and the texture decoder's guide tables
                  from the mesh's own voxels
-then cond_hr (the texture's conditioning alone), tex and finish as for a Pixal3D prop, the mesh being Hi3D's.
+then cond_hr (the texture's conditioning alone), tex and finish as for a Pixal3D prop, the mesh being Hi3D's. A prop
+asked for without its texture makes nothing that the texture alone reads: no dual grid, no hi3d_encode, no cond_hr
+(parts.applies).
 
 The sampler's kernels follow Pixal3D's switches (`accelerate`, `int8_convert`): PIXAL3D_FUSED the fused elementwise
 chains, PIXAL3D_SAGE the int8 self-attention, PIXAL3D_INT8 the blocks' linears as int8 GEMMs (PIXAL3D_HI3D_INT8=off
@@ -95,15 +97,17 @@ def applies(part: str, req: Any) -> bool:
 
 
 def spent(part: str, req: Any) -> tuple[str, ...]:
-    """What nobody reads once `part` is over for this prop."""
+    """What nobody reads once `part` is over for this prop (a refining one was given its shape: it never had the
+    sparse structure's items)."""
+    given = refining(req) > 0
     if part == "hi3d_cond":
-        return ("hi3d_ss64", "hi3d_given", "cutout")
+        return ("hi3d_given" if given else "hi3d_ss64", "cutout")
     if part in SAMPLE_PARTS and SAMPLE_PARTS.index(part) == passes(req) - 1:
         return ("hi3d_cond", "hi3d_coords")
     if part in DECODE_PARTS:
         return ("hi3d_lat",)
     if part == "hi3d_encode":
-        return ("hi3d_frames", "hi3d_rng", "rng_ss", "coords_ss")
+        return ("hi3d_frames", "hi3d_rng", "rng_ss") if given else ("hi3d_frames", "hi3d_rng", "rng_ss", "coords_ss")
     return ()
 
 
@@ -570,7 +574,8 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
         store.put_device(prop.id, "hi3d_mesh", {"vertices": torch.from_numpy(coarse.astype(np.float32)),
                                                 "faces": torch.from_numpy(faces.astype(np.int32))})
         store.put_small(prop.id, "hi3d_frames", frames)
-        _grid_ahead(store, prop, _resolution_ahead(ctx, prop, coarse, faces))
+        if _parts().textured(prop):         # (the dual grid is the texture's)
+            _grid_ahead(store, prop, _resolution_ahead(ctx, prop, coarse, faces))
     ctx.emit(_parts().Event("step", part, prop.id, 2, 2))
 
 

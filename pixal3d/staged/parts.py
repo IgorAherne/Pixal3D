@@ -995,6 +995,11 @@ def textured(prop: PropState) -> bool:
     return getattr(prop.req, "textured", True) is not False
 
 
+# What a Hi3D prop makes for its texture alone (its shape is Hi3D's mesh): the mesh's shape latent and the texture's
+# conditioning. A prop without its texture skips them.
+HI3D_TEXTURE_ALONE = ("hi3d_encode", "cond_hr")
+
+
 def refining(prop: PropState) -> bool:
     """Whether the prop's shape exists and Hi3D only refines it (PropRequest.refine_passes of a Hi3D prop)."""
     return geometry(prop) == "hi3d" and hi3d.refining(prop.req) > 0
@@ -1003,6 +1008,8 @@ def refining(prop: PropState) -> bool:
 def applies(part: str, prop: PropState) -> bool:
     if part == "tex":
         return textured(prop)
+    if part in HI3D_TEXTURE_ALONE and geometry(prop) == "hi3d" and not textured(prop):
+        return False
     if part == "ss":
         return not refining(prop)       # (the shape is given: no sparse structure is sampled)
     if part in PIXAL3D_GEOMETRY:
@@ -1026,8 +1033,11 @@ def discards(part: str, prop: PropState) -> tuple[str, ...]:
     keys = tuple(key for key in SPENT.get(part, ()) if key != "bundle" or prop.bundled)
     if part == "cond_hr":
         keys += tuple(f"image_{index}" for index in range(prop.views))
-    if part == "finish" and geometry(prop) == "hi3d":
-        keys += ("hi3d_mesh", "hi3d_subs")      # the hook holds the mesh it was handed
+    if part == "finish" and geometry(prop) == "hi3d":       # the hook holds the mesh it was handed
+        if textured(prop):
+            return keys + ("hi3d_mesh", "hi3d_subs")
+        # (what the parts it skipped would have let go of)
+        return keys + ("hi3d_mesh", *(key for skipped in HI3D_TEXTURE_ALONE for key in discards(skipped, prop)))
     return keys
 
 
@@ -1394,10 +1404,9 @@ def cond_hr(ctx: PartContext, prop: PropState, mode: str) -> None:
     grid = int(stored["res"][0]) // 16
     z1024 = ctx.take(prop, "dino1024")["z"]
     image = proj_cond.image_tensor(source, 1024, ctx.device)
-    if geometry(prop) == "hi3d":
-        if textured(prop):
-            tex = _torso(proj_cond.cond_tokens(proj_cond.SPECS["tex_1024"], z1024, image, naf, view, coords, grid))
-            ctx.store.put_device(prop.id, "cond_tex", tex)
+    if geometry(prop) == "hi3d":        # (a textured one: HI3D_TEXTURE_ALONE)
+        tex = _torso(proj_cond.cond_tokens(proj_cond.SPECS["tex_1024"], z1024, image, naf, view, coords, grid))
+        ctx.store.put_device(prop.id, "cond_tex", tex)
         return
     if not textured(prop):          # the shape's conditioning alone: nothing reads the texture's
         shape = _torso(proj_cond.cond_tokens(proj_cond.SPECS["shape_1024"], z1024, image, naf, view, coords, grid))
@@ -1638,29 +1647,30 @@ def _hand_over(ctx: PartContext, prop: PropState, decoded: "DecodedMesh", notes:
 
 def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None":
     """`finish` for a Hi3D prop: its mesh is Hi3D's, so only the texture is decoded, along the guide tables made
-    from the mesh's own voxels (hi3d.guide_subs); the mesh's holes were closed when it was extracted."""
+    from the mesh's own voxels (hi3d.guide_subs); the mesh's holes were closed when it was extracted. A prop without
+    its texture has its mesh handed over as it is, at the request's resolution (no texture grid was fitted to it)."""
     decode = _decode()
     store, loader, device = ctx.store, ctx.loader, ctx.device
-    stored = store.get_small(prop.id, "coords_hr")
-    resolution = int(stored["res"][0])
     notes = prop.noted(store.get_small(prop.id, "notes"))
     capped = mode != "uncapped"
+    if loader.get("shape_dec") is not None:
+        loader.drop("shape_dec")
+    ctx.check()
+    if not textured(prop):
+        for step in (1, 2, 3):
+            ctx.emit(Event("step", "finish", prop.id, step, 3))
+        mesh = store.get_large(prop.id, "hi3d_mesh")
+        decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=None, attrs=None,
+                              resolution=int(prop.req.resolution), attr_layout=ctx.args(prop).pbr_attr_layout)
+        loader.trim()
+        return _hand_over(ctx, prop, decoded, notes, capped)
+    stored = store.get_small(prop.id, "coords_hr")
+    resolution = int(stored["res"][0])
     voxels = decode_voxels(stored)
     limit = loader.set_cap(NATIVE_RESERVE["finish"], safety_mib=FINISH_SAFETY_MIB) if capped else 0
     room = limit - _kept_beside(ctx) if capped else 0
     chunk = chunk_for(voxels, limit if capped else _finish_limit(ctx))
     lean = mode != "normal" or (capped and lean_needed(voxels, 1, chunk, room))
-    if loader.get("shape_dec") is not None:
-        loader.drop("shape_dec")
-    ctx.check()
-    if not textured(prop):          # Hi3D's mesh as it is: nothing to decode
-        for step in (1, 2, 3):
-            ctx.emit(Event("step", "finish", prop.id, step, 3))
-        mesh = store.get_large(prop.id, "hi3d_mesh")
-        decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=None, attrs=None,
-                              resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
-        loader.trim()
-        return _hand_over(ctx, prop, decoded, notes, capped)
     _decoder(ctx, "tex_dec", chunk, lean)
     coords = stored["coords"].to(device)
     subs = [sub.to(device) for _, sub in sorted(store.get_small(prop.id, "hi3d_subs").items())]
