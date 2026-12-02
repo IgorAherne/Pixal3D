@@ -48,6 +48,9 @@ class PropRequest:
     geometry: str = "pixal3d"       # GEOMETRIES: whose networks make the shape; the texture is Pixal3D's either way
     textured: bool = True           # False: the shape alone - no texture is sampled or decoded, and hooks.finish
     #                                 gets a mesh without a texture volume (parts.textured)
+    refine_passes: int = 0          # > 0 (a Hi3D prop): the shape exists - hooks.prepare gives it (Prepared.mesh) - and
+    #                                 Hi3D's last passes, this many, refine it; no sparse structure is sampled
+    #                                 (hi3d.refining)
 
 
 @dataclass
@@ -57,6 +60,8 @@ class Prepared:
     meta: dict                      # JSON-able; handed back to hooks.bundle (multi: {"azimuths": [...]})
     cutout: Any = None              # PIL RGBA of the front picture cut out (Hi3D frames it by its alpha); a multi-view
     #                                 prop's first view serves where this is None
+    mesh: Any = None                # (vertices [V, 3] float, faces [F, 3] int) in the engine's frame ([-0.5, 0.5]^3, as
+    #                                 hooks.finish got it): the shape a refining request starts from
 
 
 @dataclass

@@ -995,9 +995,16 @@ def textured(prop: PropState) -> bool:
     return getattr(prop.req, "textured", True) is not False
 
 
+def refining(prop: PropState) -> bool:
+    """Whether the prop's shape exists and Hi3D only refines it (PropRequest.refine_passes of a Hi3D prop)."""
+    return geometry(prop) == "hi3d" and hi3d.refining(prop.req) > 0
+
+
 def applies(part: str, prop: PropState) -> bool:
     if part == "tex":
         return textured(prop)
+    if part == "ss":
+        return not refining(prop)       # (the shape is given: no sparse structure is sampled)
     if part in PIXAL3D_GEOMETRY:
         return geometry(prop) == "pixal3d"
     if part in hi3d.PARTS:
@@ -1199,6 +1206,16 @@ def cutout(ctx: PartContext, prop: PropState, mode: str) -> None:
         if getattr(front, "mode", "") != "RGBA":
             raise PropFailed("The picture's cut-out has no transparency for Hi3D to frame it by.", "input")
         ctx.store.put_small(prop.id, "cutout", front)
+    if refining(prop):
+        if getattr(prepared, "mesh", None) is None:
+            raise PropFailed("The 3D model to refine could not be read.", "input")
+        vertices, faces = prepared.mesh
+        # a large item, as the mesh a pass makes: it may go to the work folder while the prop waits for its turn
+        ctx.store.put_device(prop.id, "hi3d_given", {"vertices": torch.as_tensor(vertices, dtype=torch.float32),
+                                                     "faces": torch.as_tensor(faces, dtype=torch.int32)})
+        # the texture draws on from the state the sparse structure's sampling would have left: the seed's own here
+        drawn = torch.Generator("cpu").manual_seed(int(prop.req.seed))
+        ctx.store.put_small(prop.id, "rng_ss", {"state": drawn.get_state()})
     ctx.store.put_small(prop.id, "prep", {"meta": prepared.meta, "camera": None})
     prop.views = len(prepared.images)
 
@@ -1214,13 +1231,14 @@ def features(ctx: PartContext, prop: PropState, mode: str) -> None:
     dino = _network(ctx, "dino")
     source, view = _source(ctx, prop)
     with exact.conditioning():
-        z512 = proj_cond.encode(dino, proj_cond.image_tensor(source, 512, ctx.device))
+        # (a shape that is only refined has no sparse structure to condition: the texture's features alone)
+        z512 = None if refining(prop) else proj_cond.encode(dino, proj_cond.image_tensor(source, 512, ctx.device))
         z1024 = proj_cond.encode(dino, proj_cond.image_tensor(source, 1024, ctx.device))
-    cond = _torso(proj_cond.cond_dense(proj_cond.SPECS["ss"], z512, view))
     if geometry(prop) != "hi3d":            # cond_lr's: a Hi3D prop has no cond_lr
         ctx.store.put_device(prop.id, "dino512", {"z": z512})
     ctx.store.put_device(prop.id, "dino1024", {"z": z1024})
-    ctx.store.put_device(prop.id, "cond_ss", cond)
+    if z512 is not None:
+        ctx.store.put_device(prop.id, "cond_ss", _torso(proj_cond.cond_dense(proj_cond.SPECS["ss"], z512, view)))
     _keep_bundle(ctx, prop, source)
 
 

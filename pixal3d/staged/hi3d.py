@@ -73,19 +73,31 @@ def passes(req: Any) -> int:
     return PASSES.get(int(req.resolution), 3)
 
 
+def refining(req: Any) -> int:
+    """How many of Hi3D's passes refine a shape the caller gives (PropRequest.refine_passes, at most the request's
+    passes); 0: the shape is made here, from the sparse structure."""
+    return max(0, min(int(getattr(req, "refine_passes", 0) or 0), passes(req)))
+
+
+def first_pass(req: Any) -> int:
+    """The first pass that runs: 0, or the first of the last passes that refine a given shape."""
+    return passes(req) - refining(req) if refining(req) else 0
+
+
 def applies(part: str, req: Any) -> bool:
-    """Whether a Hi3D part runs for this request (the parts after its last pass are skipped)."""
+    """Whether a Hi3D part runs for this request (the passes before a refining request's first and those after its
+    last are skipped)."""
     if part in SAMPLE_PARTS:
-        return SAMPLE_PARTS.index(part) < passes(req)
+        return first_pass(req) <= SAMPLE_PARTS.index(part) < passes(req)
     if part in DECODE_PARTS:
-        return DECODE_PARTS.index(part) < passes(req)
+        return first_pass(req) <= DECODE_PARTS.index(part) < passes(req)
     return True
 
 
 def spent(part: str, req: Any) -> tuple[str, ...]:
     """What nobody reads once `part` is over for this prop."""
     if part == "hi3d_cond":
-        return ("hi3d_ss64", "cutout")
+        return ("hi3d_ss64", "hi3d_given", "cutout")
     if part in SAMPLE_PARTS and SAMPLE_PARTS.index(part) == passes(req) - 1:
         return ("hi3d_cond", "hi3d_coords")
     if part in DECODE_PARTS:
@@ -487,12 +499,18 @@ def encode_mesh(encoder: Any, fine: torch.Tensor, dual: torch.Tensor, intersecte
 
 
 def cond(ctx: Any, prop: Any, mode: str) -> None:
-    """The picture's conditioning and the first pass's voxels from the coarse occupancy."""
+    """The picture's conditioning and the first pass's voxels: from the coarse occupancy, or for a refining request
+    from the shape it was given, on the grid of the first pass that runs."""
     store, device, parts = ctx.store, ctx.device, _parts()
     tokens = condition(parts._network(ctx, "hi3d_dino"), parts._network(ctx, "hi3d_clip"),
                        store.get_small(prop.id, "cutout"))
-    vertices, faces = coarse_mesh(store.get_small(prop.id, "hi3d_ss64")["coords"])
-    coords, fit = voxelize(vertices, faces, STRUCTURES[0], BUDGETS[0], device)
+    if refining(prop.req):
+        given = store.get_large(prop.id, "hi3d_given")
+        vertices, faces = given["vertices"].double().numpy(), given["faces"].long().numpy()
+    else:
+        vertices, faces = coarse_mesh(store.get_small(prop.id, "hi3d_ss64")["coords"])
+    first = first_pass(prop.req)
+    coords, fit = voxelize(vertices, faces, STRUCTURES[first], BUDGETS[first], device)
     generator = torch.Generator("cpu").manual_seed(int(prop.req.seed))
     store.put_device(prop.id, "hi3d_cond", {"c": tokens.half()})
     store.put_small(prop.id, "hi3d_coords", {"coords": coords.cpu()})
@@ -536,7 +554,7 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
     ctx.emit(_parts().Event("step", part, prop.id, 1, 2))
     ctx.check()
     frames = {key: value.clone() for key, value in store.get_small(prop.id, "hi3d_frames").items()}
-    frames["matrix"][index] = matrix
+    frames["matrix"][index - first_pass(prop.req)] = matrix       # (the chain holds the passes that ran)
     if index + 1 < passes(prop.req):
         coords, fit = voxelize(vertices, faces, STRUCTURES[index + 1], BUDGETS[index + 1], device)
         store.put_small(prop.id, "hi3d_coords", {"coords": coords.cpu()})
