@@ -48,8 +48,9 @@ class PropRequest:
     geometry: str = "pixal3d"       # GEOMETRIES: whose networks make the shape; the texture is Pixal3D's either way
     textured: bool = True           # False: the shape alone - no texture is sampled or decoded, and hooks.finish
     #                                 gets a mesh without a texture volume (parts.textured)
-    refine_passes: int = 0          # > 0 (a Hi3D prop): the shape exists - hooks.prepare gives it (Prepared.mesh) - and
-    #                                 Hi3D's last passes, this many, refine it; no sparse structure is sampled
+    refine_passes: tuple = ()       # not empty (a Hi3D prop): the shape exists - hooks.prepare gives it (Prepared.mesh)
+    #                                 - and Hi3D refines it in these passes, each named by the grid it ends at (1024 |
+    #                                 1536; the last one is the request's resolution); no sparse structure is sampled
     #                                 (hi3d.refining)
 
 

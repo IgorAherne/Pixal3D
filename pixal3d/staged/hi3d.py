@@ -76,14 +76,21 @@ def passes(req: Any) -> int:
 
 
 def refining(req: Any) -> int:
-    """How many of Hi3D's passes refine a shape the caller gives (PropRequest.refine_passes, at most the request's
-    passes); 0: the shape is made here, from the sparse structure."""
-    return max(0, min(int(getattr(req, "refine_passes", 0) or 0), passes(req)))
+    """How many passes refine a shape the caller gives (PropRequest.refine_passes, at most the request's passes); 0:
+    the shape is made here, from the sparse structure."""
+    return min(len(getattr(req, "refine_passes", None) or ()), passes(req))
 
 
 def first_pass(req: Any) -> int:
-    """The first pass that runs: 0, or the first of the last passes that refine a given shape."""
+    """The first pass that runs: 0, or the first of the last passes, those that refine a given shape."""
     return passes(req) - refining(req) if refining(req) else 0
+
+
+def rung(req: Any, index: int) -> int:
+    """Where on Hi3D's ladder (STRUCTURES, BUDGETS, FACE_TARGETS) pass `index` of the request works: its own place, or
+    for a refining request the place of the grid that pass was asked at - so its finest pass can run twice."""
+    asked = getattr(req, "refine_passes", None) or ()
+    return PASSES[int(asked[index - first_pass(req)])] - 1 if refining(req) else index
 
 
 def applies(part: str, req: Any) -> bool:
@@ -513,7 +520,7 @@ def cond(ctx: Any, prop: Any, mode: str) -> None:
         vertices, faces = given["vertices"].double().numpy(), given["faces"].long().numpy()
     else:
         vertices, faces = coarse_mesh(store.get_small(prop.id, "hi3d_ss64")["coords"])
-    first = first_pass(prop.req)
+    first = rung(prop.req, first_pass(prop.req))
     coords, fit = voxelize(vertices, faces, STRUCTURES[first], BUDGETS[first], device)
     generator = torch.Generator("cpu").manual_seed(int(prop.req.seed))
     store.put_device(prop.id, "hi3d_cond", {"c": tokens.half()})
@@ -528,8 +535,9 @@ def _sample(ctx: Any, prop: Any, mode: str, index: int) -> None:
     generator = torch.Generator("cpu")
     generator.set_state(store.get_small(prop.id, "hi3d_rng")["state"])
     coords = store.get_small(prop.id, "hi3d_coords")["coords"]
-    coords, feats = sample(transformer, ctx.engine.hi3d_scheduler, ctx.take(prop, "hi3d_cond")["c"], coords, index,
-                           passes(prop.req), generator, ctx.device, _parts()._steps(ctx, prop, SAMPLE_PARTS[index], mode),
+    coords, feats = sample(transformer, ctx.engine.hi3d_scheduler, ctx.take(prop, "hi3d_cond")["c"], coords,
+                           rung(prop.req, index), passes(prop.req), generator, ctx.device,
+                           _parts()._steps(ctx, prop, SAMPLE_PARTS[index], mode),
                            kv_cache=_kv_cache_fits(ctx, int(coords.shape[0])))
     store.put_small(prop.id, "hi3d_lat", {"coords": coords, "feats": feats})
     store.put_small(prop.id, "hi3d_rng", {"state": generator.get_state()})
@@ -553,19 +561,20 @@ def decode_budget(ctx: Any, mode: str) -> float:
 def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
     store, device, part = ctx.store, ctx.device, DECODE_PARTS[index]
     stored = store.get_small(prop.id, "hi3d_lat")
-    vertices, faces, matrix = decode(_parts()._network(ctx, "hi3d_vae"), stored["coords"], stored["feats"], index,
-                                     device, decode_budget(ctx, mode))
+    vertices, faces, matrix = decode(_parts()._network(ctx, "hi3d_vae"), stored["coords"], stored["feats"],
+                                     rung(prop.req, index), device, decode_budget(ctx, mode))
     ctx.emit(_parts().Event("step", part, prop.id, 1, 2))
     ctx.check()
     frames = {key: value.clone() for key, value in store.get_small(prop.id, "hi3d_frames").items()}
     frames["matrix"][index - first_pass(prop.req)] = matrix       # (the chain holds the passes that ran)
     if index + 1 < passes(prop.req):
-        coords, fit = voxelize(vertices, faces, STRUCTURES[index + 1], BUDGETS[index + 1], device)
+        following = rung(prop.req, index + 1)
+        coords, fit = voxelize(vertices, faces, STRUCTURES[following], BUDGETS[following], device)
         store.put_small(prop.id, "hi3d_coords", {"coords": coords.cpu()})
         store.put_small(prop.id, "hi3d_frames", frames_with(frames, fit))
     else:
         began = time.perf_counter()
-        coarse, faces = simplified(back_to_coarse(vertices, frames), faces, FACE_TARGETS[index], device)
+        coarse, faces = simplified(back_to_coarse(vertices, frames), faces, FACE_TARGETS[rung(prop.req, index)], device)
         coarse, scale = into_cube(coarse)
         print(f"[HI3D] the mesh: {len(faces):,} faces of {len(vertices):,} points"
               + (f", scaled by {scale:.3f} into the cube" if scale < 1.0 else "")
