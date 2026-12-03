@@ -52,6 +52,9 @@ class PropRequest:
     #                                 - and Hi3D refines it in these passes, each named by the grid it ends at (1024 |
     #                                 1536; the last one is the request's resolution); no sparse structure is sampled
     #                                 (hi3d.refining)
+    refine_from_back: bool = False  # a refining request whose cut-out (Prepared.cutout) shows the shape's back: Hi3D
+    #                                 refines it turned half round, as that picture's front, and it is turned back
+    #                                 before anything else reads it (hi3d.from_back)
 
 
 @dataclass

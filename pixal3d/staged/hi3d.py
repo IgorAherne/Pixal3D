@@ -25,6 +25,8 @@ turns Hi3D's alone off); spconv's kernel choices come from the install's calibra
 Frames: Pixal3D's voxels lie in [-0.5, 0.5]^3, Y up with the picture's front towards +Z (its GLB step's axis swap and
 the launcher's GLB_ROTATION cancel out), which is the frame Hi3D was trained in. Every Hi3D pass fits its input mesh
 into its own grid; the chain of those maps (`frames`) brings the last pass's mesh back into the coarse mesh's frame.
+A shape refined by a picture of its back (`from_back`) goes through its passes turned half round about Y, so that
+the picture is of its front as Hi3D expects, and is turned back with the last pass's mesh (`half_turn`).
 """
 
 from __future__ import annotations
@@ -91,6 +93,12 @@ def rung(req: Any, index: int) -> int:
     for a refining request the place of the grid that pass was asked at - so its finest pass can run twice."""
     asked = getattr(req, "refine_passes", None) or ()
     return PASSES[int(asked[index - first_pass(req)])] - 1 if refining(req) else index
+
+
+def from_back(req: Any) -> bool:
+    """Whether a refining request's picture shows the given shape's back (PropRequest.refine_from_back): `cond` hands
+    the passes the shape turned half round, `_decoded` turns the last pass's mesh back."""
+    return refining(req) > 0 and bool(getattr(req, "refine_from_back", False))
 
 
 def applies(part: str, req: Any) -> bool:
@@ -269,6 +277,12 @@ def back_to_coarse(vertices: np.ndarray, frames: dict) -> np.ndarray:
         fit = {"center": frames["center"][k].numpy(), "scale": float(frames["scale"][k]), "res": int(frames["res"][k])}
         vertices = to_previous(vertices, frames["matrix"][k].numpy(), fit)
     return np.ascontiguousarray(vertices)
+
+
+def half_turn(vertices: np.ndarray) -> np.ndarray:
+    """The mesh turned half round about the up axis (Y): its back faces where its front did. Its own inverse; rows,
+    as the native code downstream reads them."""
+    return np.ascontiguousarray(vertices * np.array([-1.0, 1.0, -1.0]))
 
 
 def into_cube(vertices: np.ndarray) -> tuple[np.ndarray, float]:
@@ -511,13 +525,16 @@ def encode_mesh(encoder: Any, fine: torch.Tensor, dual: torch.Tensor, intersecte
 
 def cond(ctx: Any, prop: Any, mode: str) -> None:
     """The picture's conditioning and the first pass's voxels: from the coarse occupancy, or for a refining request
-    from the shape it was given, on the grid of the first pass that runs."""
+    from the shape it was given - turned to face the picture where that shows its back (from_back) -, on the grid of
+    the first pass that runs."""
     store, device, parts = ctx.store, ctx.device, _parts()
     tokens = condition(parts._network(ctx, "hi3d_dino"), parts._network(ctx, "hi3d_clip"),
                        store.get_small(prop.id, "cutout"))
     if refining(prop.req):
         given = store.get_large(prop.id, "hi3d_given")
         vertices, faces = given["vertices"].double().numpy(), given["faces"].long().numpy()
+        if from_back(prop.req):
+            vertices = half_turn(vertices)
     else:
         vertices, faces = coarse_mesh(store.get_small(prop.id, "hi3d_ss64")["coords"])
     first = rung(prop.req, first_pass(prop.req))
@@ -574,7 +591,10 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
         store.put_small(prop.id, "hi3d_frames", frames_with(frames, fit))
     else:
         began = time.perf_counter()
-        coarse, faces = simplified(back_to_coarse(vertices, frames), faces, FACE_TARGETS[rung(prop.req, index)], device)
+        coarse = back_to_coarse(vertices, frames)
+        if from_back(prop.req):             # (refined as its back's picture shows it: the given shape's frame again)
+            coarse = half_turn(coarse)
+        coarse, faces = simplified(coarse, faces, FACE_TARGETS[rung(prop.req, index)], device)
         coarse, scale = into_cube(coarse)
         print(f"[HI3D] the mesh: {len(faces):,} faces of {len(vertices):,} points"
               + (f", scaled by {scale:.3f} into the cube" if scale < 1.0 else "")
