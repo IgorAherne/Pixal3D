@@ -1206,8 +1206,6 @@ def cutout(ctx: PartContext, prop: PropState, mode: str) -> None:
         with exact.conditioning():
             return _network(ctx, "rembg")(image)
 
-    if geometry(prop) == "hi3d" and hi3d.card_problem() is not None:
-        raise PropFailed(hi3d.card_problem(), "input")
     prepared = ctx.hooks.prepare(prop.req, matte)
     if not prepared.images:
         raise PropFailed("The picture could not be prepared.", "input")

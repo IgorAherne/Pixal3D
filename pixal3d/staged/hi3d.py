@@ -42,6 +42,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 STRUCTURES = (64, 128, 192)                 # each pass's structure grid; the decoder extracts at 8x
 BUDGETS = (80_000, 90_000, 110_000)         # the voxels a pass takes at most (sparc3d's PASS_BUDGETS)
@@ -75,18 +76,6 @@ class Hi3DPaths:
 
 def passes(req: Any) -> int:
     return PASSES.get(int(req.resolution), 3)
-
-
-NEEDS_NEWER_CARD = "Hi3D needs an RTX 20xx graphics card or a newer one: it does not run on a GTX 10xx."
-
-
-def card_problem() -> str | None:
-    """Why this card cannot run Hi3D, in the artist's words, or None. Its transformers are fp16 networks and its
-    convolutions spconv's prebuilt kernels: a card of the "pascal" profile computes fp16 in fp32, too slowly by far
-    for networks of this size, and spconv holds no kernels for it."""
-    from ..modules import precision
-
-    return NEEDS_NEWER_CARD if precision.profile().name == "pascal" else None
 
 
 def refining(req: Any) -> int:
@@ -145,7 +134,7 @@ def register(loader: Any, paths: Hi3DPaths) -> None:
     for name, folder in (("hi3d_t512", "transformer_512"), ("hi3d_t1024", "transformer_1024")):
         with open(paths.weights / folder / "config.json", "r", encoding="utf-8") as handle:
             args = json.load(handle)
-        loader.register_checkpoint(name, paths.weights / folder / "model", int8_convert,
+        loader.register_checkpoint(name, paths.weights / folder / "model", on_card,
                                    config={"name": "sparc3d.models.transformers:Sparc3DTransformer", "args": args},
                                    file=paths.weights / folder / "model.safetensors")
     loader.register_builder("hi3d_vae", lambda device: _vae(paths, device), paths.weights / "vae" / "model.safetensors")
@@ -171,6 +160,33 @@ def picture_encoder(kind: str, folder: str) -> Any:
     return CLIPVisionModel(CLIPVisionConfig.from_pretrained(folder))
 
 
+def on_card(model: Any) -> Any:
+    """The loader's convert hook for Hi3D's two transformers (their weights on the card): the convolutions on the
+    algorithm the card has kernels for (`native_convolutions`), the linears as int8 GEMMs (`int8_convert`)."""
+    native_convolutions(model)
+    return int8_convert(model)
+
+
+def native_convolutions(model: Any) -> int:
+    """Every spconv convolution of `model` on spconv's Native algorithm where spconv holds no prebuilt GEMM kernels
+    for the card (a GTX 10xx: its implicit GEMM would be compiled at run time through NVRTC, which cannot work from
+    the wheel). conv_spconv's products on torch.mm then take each kernel offset's product, as for Pixal3D's own
+    decoders. The weights' layout is the same for every algorithm. Returns how many were switched."""
+    from ..modules.sparse.conv import conv_spconv
+
+    if conv_spconv.path() != "products":
+        return 0
+    from spconv.pytorch import ConvAlgo
+    from spconv.pytorch.conv import SparseConvolution
+
+    count = 0
+    for module in model.modules():
+        if isinstance(module, SparseConvolution) and module.algo != ConvAlgo.Native:
+            module.algo = ConvAlgo.Native
+            count += 1
+    return count
+
+
 def int8_convert(model: Any) -> Any:
     """The loader's convert hook for Hi3D's two transformers: the blocks' token-sized linears as int8 tensor-core
     GEMMs (sparc3d.nn.int8_linear on Pixal3D's own int8mm kernels) where PIXAL3D_INT8 is on and the card runs them,
@@ -178,8 +194,8 @@ def int8_convert(model: Any) -> Any:
     says off (Hi3D's own veto, the flows' int8 untouched). Half the weights' bytes on the card, a guided step at the
     finest pass about a third faster; judged end to end like the other kernels.
 
-    sparc3d's layers call int8mm's Triton GEMM itself, which compiles from sm_80 on. On an older card the flows' int8
-    GEMMs are other kernels (int8mm.gemm_path) that those layers never reach, so Hi3D's linears stay fp16 there."""
+    sparc3d's layers take int8mm itself where its GEMM is Triton's (sm_80 on); on an older card the GEMMs int8mm runs
+    there (`OldCardGemms`), where those serve Hi3D's widths - else the linears stay fp16."""
     from ..modules import int8
 
     if int8.policy() is None or os.environ.get("PIXAL3D_HI3D_INT8", "").strip().lower() in int8._OFF:
@@ -191,26 +207,81 @@ def int8_convert(model: Any) -> Any:
     if device.type != "cuda" or not int8.available(device):
         return model
     from ..modules import int8mm
-
-    if int8mm.gemm_path() != "triton":
-        return model
     from sparc3d.nn import int8_linear
 
-    int8_linear.install(int8mm)
+    int8_linear.install(int8mm if int8mm.gemm_path() == "triton" else OldCardGemms)
     before = int8._bytes(model)
     counts = int8_linear.convert(model, int8_linear.DEFAULT_POLICY)
     if counts:
         print(f"[INT8] Hi3D's {type(model).__name__} (policy {int8_linear.DEFAULT_POLICY}): "
               + ", ".join(f"{kind} x{count}" for kind, count in counts.items())
-              + f" as int8 GEMMs ({int8.KERNEL}; PIXAL3D_INT8), {before / 2**20:,.0f} -> "
+              + f" as int8 GEMMs ({int8mm.kernel_name()}; PIXAL3D_INT8), {before / 2**20:,.0f} -> "
               f"{int8._bytes(model) / 2**20:,.0f} MiB of weights", flush=True)
     return model
+
+
+class OldCardGemms:
+    """int8mm's kernels as sparc3d's int8 layers call them (sparc3d.nn.int8_linear.KERNELS), on a card whose int8
+    GEMMs are not Triton's (an RTX 20xx, a GTX 10xx): the GEMM through int8mm.int8_linear, which takes the rows
+    quantised and runs the card's kernel (int8mm.gemm_path: pixal3d_kernels' tensor-core or dp4a GEMM, else
+    torch._int_mm) with the scales, the bias and GELU applied after the integer product. Per-row scales only (the
+    "rows" policy): the "group" policy's int8 output of fc1 is an epilogue of the Triton GEMM. `ready` tries the
+    kernels at Hi3D's widths first: a pixal3d_kernels build from before 0.2.2 has no form for 2112 (its GEMM wants K
+    in multiples of 128, its quantiser had no team shape for a row of 2112)."""
+
+    WIDTHS = ((2112, 2112), (8448, 2112), (2112, 8448))        # (K, N) of the blocks' linears
+
+    quantize_rows = staticmethod(lambda x, group=0: _int8mm().quantize_rows(x, group))
+    quantize_weight = staticmethod(lambda w: _int8mm().quantize_weight(w))
+    dequantize_rows = staticmethod(lambda q, s: _int8mm().dequantize_rows(q, s))
+
+    @staticmethod
+    def gemm(xq: torch.Tensor, xs: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, bias: torch.Tensor | None, *,
+             gelu: bool = False, out: str = "fp16", group: int = 0, cfg: Any = None) -> torch.Tensor:
+        if out != "fp16" or group or xs.dim() != 1:
+            raise ValueError(f"the old cards' int8 GEMM takes per-row scales and writes fp16, not {out} (group {group})")
+        return _int8mm().int8_linear((xq, xs), w_q, w_s, bias, gelu=gelu, out_dtype=torch.float16)
+
+    @staticmethod
+    @torch.no_grad()
+    def ready(device: torch.device) -> tuple[bool, str]:
+        int8mm = _int8mm()
+        ok, why = int8mm.ready(device)
+        if not ok:
+            return ok, why
+        g = torch.Generator(device=device).manual_seed(0)
+        for k, n in OldCardGemms.WIDTHS:
+            x = torch.randn((300, k), device=device, generator=g).half()
+            w = torch.randn((n, k), device=device, generator=g) * 0.05
+            b = torch.randn((n,), device=device, generator=g)
+            xq, xs = OldCardGemms.quantize_rows(x)
+            rq, rs = int8mm.quantize_rows_torch(x)
+            if not (torch.equal(xq, rq) and torch.equal(xs, rs)):
+                return False, f"the quantiser differs from the torch reference at K = {k}"
+            wq, ws = int8mm.quantize_weight(w)
+            for gelu in (False, True):
+                exact = int8mm.int8_linear((xq, xs), wq, ws, b, gelu=gelu, out_dtype=torch.float32)
+                worst, _ = int8mm.within(exact, int8mm.reference(xq, xs, wq, ws, b, gelu),
+                                         int8mm.reference_mag(xq, xs, wq, ws, b), gelu=gelu)
+                if worst > 1.0:
+                    return False, f"the GEMM at K = {k}, N = {n} (gelu={gelu}) is {worst:.2f}x its bound off"
+                if not torch.equal(OldCardGemms.gemm(xq, xs, wq, ws, b, gelu=gelu), exact.half()):
+                    return False, f"the GEMM's fp16 output at K = {k}, N = {n} is not its fp32 output rounded"
+        return True, ""
+
+
+def _int8mm() -> Any:
+    from ..modules import int8mm
+
+    return int8mm
 
 
 def _vae(paths: Hi3DPaths, device: str) -> Any:
     from sparc3d.models.autoencoders.config import load_sparconv_vae
 
-    return load_sparconv_vae(paths.weights / "vae", device=device)
+    vae = load_sparconv_vae(paths.weights / "vae", device=device)
+    native_convolutions(vae)
+    return vae
 
 
 def scheduler(paths: Hi3DPaths) -> Any:
@@ -440,21 +511,31 @@ def accelerate(device: str) -> None:
     """Hi3D's sampler kernels, chosen once a process at its first pass (and spconv's kernel choices restored from
     the calibration record), under Pixal3D's own switches as Pixal3D reads them: the fused elementwise chains
     (sparc3d's SPARC3D_FUSED kernels) where PIXAL3D_FUSED is its default "rounded" (modules.fused.MODE), the int8
-    self-attention on sm_80+ cards where PIXAL3D_SAGE is on (modules.sage.from_env). Both check themselves on the
-    card first and stand down if that fails. The sampler's bit-identical savings (SPARC3D_FAST) are sparc3d's own
-    default; the int8 GEMMs are chosen at load (`int8_convert`)."""
+    self- and cross-attention where PIXAL3D_SAGE is on (modules.sage.from_env): sparc3d's Triton kernel on sm_80+
+    cards, SageAttention's kernel for the card below (`old_card_attention`). Each checks itself on the card first and
+    stands down if that fails. The sampler's bit-identical savings (SPARC3D_FAST) are sparc3d's own default; the int8
+    GEMMs are chosen at load (`int8_convert`)."""
     global _kernels_chosen
     if _kernels_chosen:
         return
     _kernels_chosen = True
     from sparc3d.nn import accel
 
-    from ..modules import fused, sage
+    from ..modules import fused, precision, sage
 
-    accel.FUSED = fused.MODE == "rounded"
+    accel.FUSED = fused.MODE == "rounded" and precision.profile().triton
     card = torch.device(device)
     _restore_spconv_choices(card)
-    if card.type != "cuda" or not sage.from_env() or torch.cuda.get_device_capability(card) < (8, 0):
+    if card.type != "cuda":
+        return
+    if precision.profile().name != "ampere":
+        accel.self_attention = accel.cross_attention = old_card_attention
+        sage_runs = sage.from_env() and sage.ready(card)
+        print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL}), the heads padded to "
+              f"{sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
+              + (" in fp32" if precision.profile().name == "pascal" else "")), flush=True)
+        return
+    if not sage.from_env():
         return
     from sparc3d.nn.sparse.attention import int8_attention
 
@@ -463,6 +544,37 @@ def accelerate(device: str) -> None:
               flush=True)
     else:
         print(f"[HI3D] int8 self-attention is off on this card: {int8_attention.state().get('why')}", flush=True)
+
+
+def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+    """The attention of one sequence on a card before the RTX 30xx (q [1, N, H, D], k and v [1, L, H, D], fp16):
+    SageAttention's kernel for the card where PIXAL3D_SAGE is on and it passed its checks there (modules/sage.py:
+    int8 Q.K^T - by dp4a on a GTX 10xx, on the tensor cores of an RTX 20xx - and fp32 / fp16 P.V; the RTX 30xx's Hi3D
+    runs an int8 Q.K^T too), the heads padded from Hi3D's 96 channels to the kernel's 128: zeros add nothing to q.k
+    nor to the answer's first channels, and q carries sqrt(128 / 96), so that the kernel's 1 / sqrt(128) is the
+    network's 1 / sqrt(96). Without it, on a GTX 10xx PyTorch's SDPA in fp32 (`fp32_attention`), elsewhere None:
+    the transformer's own SDPA."""
+    from ..modules import precision, sage
+
+    d = q.shape[-1]
+    if (d <= sage.HEAD_DIM and min(q.shape[1], k.shape[1]) >= sage.MIN_TOKENS and sage.from_env()
+            and sage.ready(q.device)):
+        def padded(t: torch.Tensor, factor: float = 1.0) -> torch.Tensor:
+            out = t.new_zeros((*t.shape[:-1], sage.HEAD_DIM))
+            out[..., :d] = t * factor if factor != 1.0 else t
+            return out
+
+        return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v))[..., :d]
+    return fp32_attention(q, k, v) if precision.profile().name == "pascal" else None
+
+
+def fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """The attention of one sequence (q [1, N, H, D], k and v [1, L, H, D], fp16) by PyTorch's SDPA in fp32, the answer
+    in q's dtype: on a GTX 10xx its fp16 kernel takes twenty times as long (a GTX 1070, 13.4k tokens of 22 heads x 96:
+    11.9 s a call against 0.55 s)."""
+    out = F.scaled_dot_product_attention(q.float().transpose(1, 2), k.float().transpose(1, 2),
+                                         v.float().transpose(1, 2))
+    return out.transpose(1, 2).to(q.dtype)
 
 
 # The model calls of the parts, each one function (the engine's checks stand fakes in for them).
