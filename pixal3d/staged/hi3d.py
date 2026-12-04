@@ -531,8 +531,8 @@ def accelerate(device: str) -> None:
     if precision.profile().name != "ampere":
         accel.self_attention = accel.cross_attention = old_card_attention
         sage_runs = sage.from_env() and sage.ready(card)
-        print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL}), the heads padded to "
-              f"{sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
+        print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL_INT8PV or sage.KERNEL}), the "
+              f"heads padded to {sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
               + (" in fp32" if precision.profile().name == "pascal" else "")), flush=True)
         return
     if not sage.from_env():
@@ -549,8 +549,9 @@ def accelerate(device: str) -> None:
 def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
     """The attention of one sequence on a card before the RTX 30xx (q [1, N, H, D], k and v [1, L, H, D], fp16):
     SageAttention's kernel for the card where PIXAL3D_SAGE is on and it passed its checks there (modules/sage.py:
-    int8 Q.K^T - by dp4a on a GTX 10xx, on the tensor cores of an RTX 20xx - and fp32 / fp16 P.V; the RTX 30xx's Hi3D
-    runs an int8 Q.K^T too), the heads padded from Hi3D's 96 channels to the kernel's 128: zeros add nothing to q.k
+    int8 Q.K^T - by dp4a on a GTX 10xx, on the tensor cores of an RTX 20xx -, and the P.V in int8 where the install's
+    race found that kernel faster on the card, as the flows' detail passes take it, else in fp32 / fp16; the RTX 30xx's
+    Hi3D runs an int8 Q.K^T too), the heads padded from Hi3D's 96 channels to the kernel's 128: zeros add nothing to q.k
     nor to the answer's first channels, and q carries sqrt(128 / 96), so that the kernel's 1 / sqrt(128) is the
     network's 1 / sqrt(96). Without it, on a GTX 10xx PyTorch's SDPA in fp32 (`fp32_attention`), elsewhere None:
     the transformer's own SDPA."""
@@ -564,7 +565,7 @@ def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tor
             out[..., :d] = t * factor if factor != 1.0 else t
             return out
 
-        return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v))[..., :d]
+        return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v), int8pv=True)[..., :d]
     return fp32_attention(q, k, v) if precision.profile().name == "pascal" else None
 
 
