@@ -77,6 +77,18 @@ def passes(req: Any) -> int:
     return PASSES.get(int(req.resolution), 3)
 
 
+NEEDS_NEWER_CARD = "Hi3D needs an RTX 20xx graphics card or a newer one: it does not run on a GTX 10xx."
+
+
+def card_problem() -> str | None:
+    """Why this card cannot run Hi3D, in the artist's words, or None. Its transformers are fp16 networks and its
+    convolutions spconv's prebuilt kernels: a card of the "pascal" profile computes fp16 in fp32, too slowly by far
+    for networks of this size, and spconv holds no kernels for it."""
+    from ..modules import precision
+
+    return NEEDS_NEWER_CARD if precision.profile().name == "pascal" else None
+
+
 def refining(req: Any) -> int:
     """How many passes refine a shape the caller gives (PropRequest.refine_passes, at most the request's passes); 0:
     the shape is made here, from the sparse structure."""
