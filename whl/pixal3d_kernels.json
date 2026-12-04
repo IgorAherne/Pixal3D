@@ -1,26 +1,18 @@
 {
-  "wheel": "pixal3d_kernels-0.2.1-cp39-abi3-win_amd64.whl",
-  "sha256": "2b52385f1d046381732fe476e032fe2650f56236ee8ed41c2707feb33bfd5b37",
-  "size_bytes": 3401013,
-  "built": "2026-11-08T15:51:12+00:00",
-  "build_seconds": 34,
+  "wheel": "pixal3d_kernels-0.2.2-cp39-abi3-win_amd64.whl",
+  "sha256": "bf7bac44c5015895b740cec292b1c709fc353f2ca84d3216dc776896ecc30a08",
+  "size_bytes": 3401169,
+  "built": "2026-12-04T17:32:12+00:00",
+  "build_seconds": 36,
   "source": {
-    "path": "C:\\_myDrive\\repos\\spellcast3d\\code\\pixal3d\\pixal3d_kernels",
-    "commit": "7956031139345fe64103917cb322de5b936f87ab",
-    "branch": "master",
-    "uncommitted_files_sha256": {
-      "README.md": "971d867f2bc4be371a37c4b546d5db33f309ac904dd5fba1a3adfa3bebc31910",
-      "csrc/int8_gemm.h": "c16a5f5ff73c7fce4c756b0eb376413bfaad4c59874d459328c91441cf8b2bf6",
-      "csrc/int8_gemm_dp4a_twins.cu": "b25c62e7f6c1a498d337255b75fd9d998da309a53adcf52801e46a32489bbf60",
-      "csrc/ops.cpp": "dbec5bce4a326402e0ac51da40f6521dd2d6a373c833cbbd2ed9d948da7fb9fb",
-      "pixal3d_kernels/__init__.py": "d89007bc1ce6597c7bbf1fef7d75443046fab330138317c4aae4ec3b8640fdf7",
-      "setup.py": "dc7572396abf419f06dd36e5d09821387916a6845d866d72b21af2becd15eea5"
-    },
-    "uncommitted_files_note": "recomputed after the build (the build's own list missed the first status line); the files unchanged since"
+    "path": "C:\\_myDrive\\repos\\spellcast3d\\temp_code\\p3d-oldcards\\pixal3d_kernels",
+    "commit": "f06edea",
+    "branch": "oldcards",
+    "note": "built from the worktree's files, which the commit holds unchanged"
   },
-  "what_for": "0.2.0 plus Spellcast3D round O's twins of the dp4a GEMM (int8_gemm_group_q4 / _f5, the shipped kernel's bits with other code shapes, raced at install by the fork's int8mm.py through old_cards' calibration step)",
+  "what_for": "0.2.1 plus Hi3D's widths: the GEMMs with per-row scales take any K of whole 64-wide stages (Hi3D's 2112), the quantiser any segment of a multiple of 8 values; the Hi3D transformers' int8 linears on RTX 20xx and GTX 10xx (the fork's staged/hi3d.py OldCardGemms)",
   "build": {
-    "command": "C:\\_myDrive\\repos\\spellcast3d\\release\\cache\\wheels\\build\\round-o-pascal-wheels\\kernels\\venv\\Scripts\\python.exe -m pip wheel C:\\_myDrive\\repos\\SPELLC~1\\release\\cache\\wheels\\build\\ROUND-~4\\kernels\\src --no-deps --no-build-isolation --disable-pip-version-check -v -w C:\\_myDrive\\repos\\spellcast3d\\release\\cache\\wheels\\build\\round-o-pascal-wheels\\kernels\\wheel-out",
+    "command": "<round L's code/devtools/pixal3d-lowmem/round-l/build_wheels.py kernels, its source the worktree above>: python -m pip wheel <src> --no-deps --no-build-isolation --disable-pip-version-check -v -w <out>",
     "env": {
       "CUDA_HOME": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8",
       "CUDA_PATH": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8",
@@ -57,9 +49,5 @@
     }
   },
   "wheel_files": 6,
-  "previous": "pixal3d_kernels-0.2.0-cp39-abi3-win_amd64.whl",
-  "against_previous": {
-    "summary": "448 kernels identical to 0.2.0's at every architecture, 56 new (the 7 dp4a twin kernels x 8 architectures), the same file list; __init__.py differs (the twins' fake registrations)",
-    "record": "code/logs/profiling/pixal3d-lowmem/round-o/pascal-kernels/compare-kernels-0.2.0-0.2.1.json"
-  }
+  "previous": "pixal3d_kernels-0.2.1-cp39-abi3-win_amd64.whl"
 }
