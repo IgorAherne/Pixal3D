@@ -164,7 +164,10 @@ def int8_convert(model: Any) -> Any:
     GEMMs (sparc3d.nn.int8_linear on Pixal3D's own int8mm kernels) where PIXAL3D_INT8 is on and the card runs them,
     as the flows' linears are converted (modules/int8.py); the model unchanged otherwise, or where PIXAL3D_HI3D_INT8
     says off (Hi3D's own veto, the flows' int8 untouched). Half the weights' bytes on the card, a guided step at the
-    finest pass about a third faster; judged end to end like the other kernels."""
+    finest pass about a third faster; judged end to end like the other kernels.
+
+    sparc3d's layers call int8mm's Triton GEMM itself, which compiles from sm_80 on. On an older card the flows' int8
+    GEMMs are other kernels (int8mm.gemm_path) that those layers never reach, so Hi3D's linears stay fp16 there."""
     from ..modules import int8
 
     if int8.policy() is None or os.environ.get("PIXAL3D_HI3D_INT8", "").strip().lower() in int8._OFF:
@@ -175,9 +178,11 @@ def int8_convert(model: Any) -> Any:
         return model
     if device.type != "cuda" or not int8.available(device):
         return model
-    from sparc3d.nn import int8_linear
-
     from ..modules import int8mm
+
+    if int8mm.gemm_path() != "triton":
+        return model
+    from sparc3d.nn import int8_linear
 
     int8_linear.install(int8mm)
     before = int8._bytes(model)
