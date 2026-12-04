@@ -27,6 +27,14 @@ same sum whatever rows it is grouped with, with SPLITK 1 - the reference's own c
 (64 -> 16 channels at 2^20-2^22 rows in the calibration record); the per-voxel means are the same 4-element
 reductions; the residual's add is the same elementwise sum. A single box (a small prop) takes the reference's own
 calls. Measured bit-identical on the knight's and the boy's 1536 grids.
+
+On spconv (the cards below sm_80) the convolutions run on conv_spconv's pair tables instead: a box's own, a level's
+for the windows (chunked.conv_rows). On its implicit GEMM the latent is the reference's bit for bit (an RTX 2060
+SUPER, a tree's 5.7 M voxels at 768: 211 bytes a fine voxel against 953). On its products on torch.mm a whole
+level's call holds a gathered copy and a product of the level for every offset, so a level larger than a window is
+convolved in windows too (level_conv), none smaller than the shape's floor: the latent is then the reference's to
+rounding (a GTX 1070, 5.5 M voxels: 3 parts in 10,000 on average), where the reference's own forward stops at about
+6 M voxels on an 8 GB card.
 """
 
 from __future__ import annotations
@@ -59,16 +67,11 @@ def _mark(phase: str) -> None:
 
 
 def applies(encoder: Any, x: sp.SparseTensor) -> bool:
-    """Whether `encoder` runs x this way: box_voxels set, no gradients, not training, flex_gemm's masked split-K
-    algorithm (the one whose rows this module reproduces), the fine level without blocks of its own, one item."""
+    """Whether `encoder` runs x this way: box_voxels set, no gradients, not training, a backend whose convolutions
+    give a box's rows the whole table's (chunked.backend), the fine level without blocks of its own, one item."""
     if not getattr(encoder, "box_voxels", 0) or torch.is_grad_enabled() or encoder.training or not x.coords.is_cuda:
         return False
-    if encoder.num_blocks[0] != 0:
-        return False
-    from ...modules.sparse import config as sparse_config
-    from ...modules.sparse.conv import config as conv_config
-
-    if sparse_config.CONV != "flex_gemm" or conv_config.FLEX_GEMM_ALGO != "masked_implicit_gemm_splitk":
+    if encoder.num_blocks[0] != 0 or not chunked.backend():
         return False
     return bool((x.coords[:, 0] == 0).all())
 
@@ -100,8 +103,11 @@ def norm_silu_inplace(norm: Any, feats: torch.Tensor) -> None:
 
 
 def box_conv(conv: Any, feats: torch.Tensor, coords: torch.Tensor, spatial: torch.Size) -> torch.Tensor:
-    """conv over the voxels `coords` [m, 4] int32 with features `feats` [m, C] alone (a box with its halo), by
-    flex_gemm's masked implicit GEMM with SPLITK 1 on neighbour tables built for these rows."""
+    """conv over the voxels `coords` [m, 4] int32 with features `feats` [m, C] alone (a box with its halo): by
+    flex_gemm's masked implicit GEMM with SPLITK 1 on neighbour tables built for these rows, or on spconv on the
+    box's own pair table."""
+    if chunked.backend() == "spconv":
+        return chunked.conv_rows(conv, sp.SparseTensor(feats=feats, coords=coords.contiguous()))
     from flex_gemm.ops import spconv
     from flex_gemm.ops.spconv import SubMConv3dFunction
 
@@ -128,17 +134,40 @@ def box_conv(conv: Any, feats: torch.Tensor, coords: torch.Tensor, spatial: torc
 
 def conv_into(conv: Any, x: sp.SparseTensor, acc: torch.Tensor) -> None:
     """acc += conv(x).feats, a window of CONV_WINDOW rows at a time on the level's neighbour tables (built here, as
-    the reference's call would build and keep them) with SPLITK 1; the whole table at once where the reference's
-    own call splits the sum (chunked.reference_splitk), so that the rows keep its bits."""
+    the reference's call would build and keep them): flex_gemm's with SPLITK 1 - the whole table at once where the
+    reference's own call splits the sum (chunked.reference_splitk), so that the rows keep its bits - or spconv's
+    pairs of the level, where a level of one window is the reference's own call."""
     n = x.feats.shape[0]
-    Co, Ci = conv.weight.shape[0], conv.weight.shape[-1]
-    if chunked.reference_splitk(n, Ci, Co) != 1:
-        acc.add_(conv(x).feats)
-        return
-    chunked.neighbors(conv, x)
-    for a in range(0, n, CONV_WINDOW):
-        b = min(n, a + CONV_WINDOW)
+    window = CONV_WINDOW
+    if chunked.backend() == "flex_gemm":
+        Co, Ci = conv.weight.shape[0], conv.weight.shape[-1]
+        if chunked.reference_splitk(n, Ci, Co) != 1:
+            acc.add_(conv(x).feats)
+            return
+        chunked.neighbors(conv, x)
+    else:
+        window = chunked.conv_window(conv, CONV_WINDOW)
+        if n <= window:
+            acc.add_(chunked.whole_conv(conv, x))
+            return
+    for a in range(0, n, window):
+        b = min(n, a + window)
         acc[a:b].add_(chunked.conv_rows(conv, x, slice(a, b)))
+
+
+def level_conv(conv: Any, x: sp.SparseTensor) -> torch.Tensor:
+    """conv(x).feats of a whole level: the reference's own call (chunked.whole_conv), or on spconv's products, where
+    that call would not fit beside a large level, a window of rows at a time (a row's sums then rounded as its
+    window's call rounds them)."""
+    n = x.feats.shape[0]
+    window = chunked.conv_window(conv, CONV_WINDOW)
+    if not chunked.on_products() or n <= window:
+        return chunked.whole_conv(conv, x)
+    out = torch.empty((n, conv.weight.shape[0]), dtype=x.feats.dtype, device=x.feats.device)
+    for a in range(0, n, window):
+        b = min(n, a + window)
+        out[a:b] = chunked.conv_rows(conv, x, slice(a, b))
+    return out
 
 
 def skip_means(feats: torch.Tensor, groups: int) -> torch.Tensor:
@@ -247,7 +276,7 @@ def forward_lean(encoder: Any, coords: torch.Tensor, rows: Callable[[Any], torch
     for i in range(1, last + 1):
         level = blocks[i]
         for block in (level if i == last else level[:-1]):
-            h = chunked.convnext(block, h, chunked.whole_conv, False, window)
+            h = chunked.convnext(block, h, level_conv, False, window)
         _mark(f"level {i} blocks ({h.feats.shape[0]:,} rows)")
         if i == last:
             break
@@ -255,7 +284,7 @@ def forward_lean(encoder: Any, coords: torch.Tensor, rows: Callable[[Any], torch
         groups = h.feats.shape[1] * 8 // down.out_channels
         means = skip_means(h.feats, groups)
         norm_silu_inplace(down.norm1, h.feats)          # the means are taken: nobody else reads these rows
-        q = down.conv1(h).feats
+        q = level_conv(down.conv1, h)
         forget_neighbors(h)                             # conv1 was the level's last convolution
         coarse, dest = layout(down, h)
         cells = coarse.coords.shape[0]

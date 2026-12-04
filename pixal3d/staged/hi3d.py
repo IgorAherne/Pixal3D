@@ -707,10 +707,22 @@ def _grid(store: Any, prop: Any, mesh: dict, resolution: int) -> tuple[torch.Ten
 ENCODE_BYTES_PER_VOXEL = 256        # the shape encoder's peak on the card per fine voxel beside its weights: 203-216
 #                                     bytes measured with the fine level encoded in boxes (models/sc_vaes/lean_encode.py)
 #                                     on the boy (4.0 M voxels), the knight (6.9 M) and the dragon (9.4 M) at 1536;
-#                                     the whole-table forward took 958
+#                                     (flex_gemm), 203-211 on spconv's implicit GEMM (a tree's 22.7 M)
+WHOLE_ENCODE_BYTES_PER_VOXEL = 1024  # the whole-table forward's (953-958 measured), where nothing encodes in boxes
+# On spconv's products on torch.mm a window's rows and product stand beside the tables (a GTX 1070: 1,875 MiB at
+# 5.5 M voxels, 2,426 at 8.1 M, 4,865 at 21.9 M)
+PRODUCTS_ENCODE_BYTES_PER_VOXEL = 200
+PRODUCTS_ENCODE_WINDOW_MIB = 1100
 
 
 def encode_mib(voxels: int) -> float:
+    """The shape encoder's foreseen peak on the card beside its weights, as this process's backend encodes."""
+    from ..models.sc_vaes import chunked
+
+    if not chunked.backend():
+        return voxels * WHOLE_ENCODE_BYTES_PER_VOXEL / 2**20
+    if chunked.on_products():
+        return voxels * PRODUCTS_ENCODE_BYTES_PER_VOXEL / 2**20 + PRODUCTS_ENCODE_WINDOW_MIB
     return voxels * ENCODE_BYTES_PER_VOXEL / 2**20
 
 

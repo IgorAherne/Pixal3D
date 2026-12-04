@@ -376,6 +376,24 @@ def whole_conv(conv: Any, x: sp.SparseTensor) -> torch.Tensor:
     return conv(x).feats
 
 
+def on_products() -> bool:
+    """Whether the convolutions are spconv's products on torch.mm (the cards without its GEMM kernels), where a
+    whole level's call holds a gathered copy and a product of the level for every offset."""
+    if not _spconv():
+        return False
+    from ...modules.sparse.conv import conv_spconv
+    return conv_spconv.path() == "products"
+
+
+def conv_window(conv: Any, window: int) -> int:
+    """The rows of a call that convolves a level a window at a time: `window`, or the shape's floor where the
+    products would pad a smaller call up to it (conv_spconv.products)."""
+    if not on_products():
+        return window
+    from ...modules.sparse.conv import products_floor
+    return max(window, products_floor.floor_for("products", conv.weight.shape[-1], conv.weight.shape[0]))
+
+
 # ------------------------------------------------------------------------------------------------ the blocks
 
 def _slab_rows(width: int, itemsize: int = 2, budget: Optional[int] = None) -> int:
