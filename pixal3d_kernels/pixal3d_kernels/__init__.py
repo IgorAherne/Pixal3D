@@ -12,7 +12,8 @@ then GELU(tanh) when asked, exactly int8mm.reference()'s semantics. xq int8 [M, 
 or [M, K // 128] (per row and 128-K group), wq int8 [N, K], ws fp32 [N] (per output channel) or [N, K // 128] (per
 channel and group, column-major as int8mm.quantize_weight(group=128) lays it out; another layout is copied), bias fp32
 [N] or None; out_dtype float16 / float32 / bfloat16, or int32 for the raw integer sum (per-row scales, no bias / GELU:
-the checks). K % 128 == 0, N % 16 == 0, any M >= 0. The integer products are exact (int32
+the checks). K % 128 == 0 with group scales, K % 64 == 0 with per-row and per-channel ones; N % 16 == 0, any
+M >= 0. The integer products are exact (int32
 per group, or over the whole K with per-row scales); a group's sum is scaled into an fp32 accumulator.
 
 The element-wise kernels give the bits of the eager torch chains they stand for (README.md, "The element-wise

@@ -22,6 +22,8 @@
 namespace pixal3d_kernels {
 
 constexpr int GROUP = 128;                  // input channels per group scale
+constexpr int K_STAGE = 64;                 // the K of a stage of every kernel: per-row scales take any K of whole
+                                            // stages (Hi3D's 2112 = 33 x 64), group scales two stages a group
 
 enum OutType : int { OUT_F32 = 0, OUT_F16 = 1, OUT_BF16 = 2, OUT_I32 = 3 };
 

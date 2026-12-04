@@ -89,10 +89,11 @@ at::Tensor gemm_op(const at::Tensor & xq_in, const at::Tensor & xs_in, const at:
     const int64_t M = xq_in.size(0), K = xq_in.size(1), N = wq_in.size(0);
     TORCH_CHECK(wq_in.size(1) == K, "xq [M, K] and wq [N, K] differ in K");
     TORCH_CHECK(N % 16 == 0 && N > 0, "N must be a positive multiple of 16, got ", N);
-    TORCH_CHECK(K % GROUP == 0 && K > 0, "K must be a positive multiple of 128, got ", K);
     TORCH_CHECK(M < (int64_t(1) << 31) && N < (int64_t(1) << 31) && K < (int64_t(1) << 24), "sizes out of range");
     const bool a_group = xs_in.dim() == 2;
     const bool b_group = ws_in.dim() == 2;
+    const int k_step = a_group || b_group ? GROUP : K_STAGE;
+    TORCH_CHECK(K % k_step == 0 && K > 0, "K must be a positive multiple of ", k_step, " here, got ", K);
     if (a_group) {
         TORCH_CHECK(xs_in.size(0) == M && xs_in.size(1) * GROUP == K, "xs must be [M] or [M, K / 128]");
     } else {
@@ -243,9 +244,17 @@ std::tuple<at::Tensor, at::Tensor> op_quantize_rows(const at::Tensor & x_in, con
     } else {
         while (chunks / vpt > 1024 && vpt < 4) vpt *= 2;
     }
-    const int64_t team = chunks / vpt;
-    TORCH_CHECK(team * 8 * vpt == seg && team <= 1024 && (team > 32 ? team % 32 == 0 : (team & (team - 1)) == 0),
-                "segment of ", seg, " values: no team shape for it");
+    // a team is a power of two up to a warp, or whole warps; its lanes past the segment's end hold no values (a
+    // segment of 2112, Hi3D's width: 264 chunks, a team of 9 warps)
+    int64_t team = (chunks + vpt - 1) / vpt;
+    if (team > 32) {
+        team = (team + 31) / 32 * 32;
+    } else {
+        int64_t lanes = 1;
+        while (lanes < team) lanes *= 2;
+        team = lanes;
+    }
+    TORCH_CHECK(team <= 1024, "segment of ", seg, " values: no team shape for it");
     at::Tensor inv;
     if (inv_smooth.has_value()) {
         TORCH_CHECK(inv_smooth->numel() == K, "inv_smooth must hold K values");

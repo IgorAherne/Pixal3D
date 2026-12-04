@@ -262,7 +262,7 @@ bool int8_gemm_dp4a_loaded() {
 }
 
 cudaError_t int8_gemm_dp4a(const Int8GemmParams & p, const bool a_group, const bool b_group, cudaStream_t stream) {
-    if (p.K % (2 * BK) || (p.out == OUT_I32 && (a_group || b_group))) {
+    if (p.K % (a_group || b_group ? 2 * BK : BK) || (p.out == OUT_I32 && (a_group || b_group))) {
         return cudaErrorInvalidValue;
     }
     Int8GemmParams q = p;

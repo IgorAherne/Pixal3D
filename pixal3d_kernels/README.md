@@ -41,8 +41,9 @@ an empty stub that the dispatcher never launches), no VLAs or GCC-only construct
 | out_dtype | torch.float16 / float32 / bfloat16; torch.int32 = the raw integer sum (per-row / per-channel scales, no bias, no GELU: for checks) |
 | raster, kernel | developer knobs: the tile order (0 = default) and the kernel family (0 = by the card, 1 = tensor cores, 2 = dp4a) |
 
-Requirements: K % 128 == 0, N % 16 == 0, any M >= 0 (M = 0 gives an empty result; M < 16 works, unhurried), all
-tensors on one CUDA device of compute capability 6.1 or newer.
+Requirements: K % 128 == 0 with group scales on either operand, K % 64 == 0 (whole K stages) with per-row and
+per-channel scales (0.2.2 on: Hi3D's width 2112 = 33 x 64), N % 16 == 0, any M >= 0 (M = 0 gives an empty result;
+M < 16 works, unhurried), all tensors on one CUDA device of compute capability 6.1 or newer.
 
 The kernel family by the card: the tensor-core kernel on sm_75 and newer, dp4a below. Each kernel's body exists only in
 code compiled for its architecture or newer; a build whose code for the card would be JIT-compiled from older PTX
