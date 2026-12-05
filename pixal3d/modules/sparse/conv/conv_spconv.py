@@ -9,8 +9,9 @@ objects when it assigns the weights (load_state_dict(assign=True)), so a one-off
 unregistered it never sees the network's eval(): it runs spconv's training-mode forward - the bias added to the
 GEMM's fp16 output afterwards, not in its epilogue - and that is the arithmetic every path here keeps.
 
-spconv's GEMM kernels are prebuilt for sm_60, 70, 75, 80, 86, 89 and 90 only; on another card (a GTX 10xx is sm_61)
-spconv compiles them at run time through NVRTC, which cannot work from the wheel: no headers are shipped and no
+spconv's GEMM kernels are prebuilt for sm_60, 70, 75, 80, 86, 89 and 90; newer cards (sm_100, sm_120) run them
+from the wheel's PTX. A card with neither (a GTX 10xx is sm_61: CompileInfo.arch_is_compatible_gemm says no) would
+have spconv compile them at run time through NVRTC, which cannot work from the wheel: no headers are shipped and no
 include path is given ("could not open source file tensorview/core/all.h", a GTX 1080). Such a card runs spconv's
 Native algorithm with the products on torch.mm, one GEMM per kernel offset (`indice_conv_torch`, put in place of
 spconv's ops.indice_conv, which its module reaches for subm, strided and inverse convolutions alike).
@@ -139,13 +140,13 @@ _torch_products: Optional[bool] = None
 
 
 def _products_in_torch() -> bool:
-    """True on a card whose spconv GEMM kernels are not prebuilt (the module's docstring): the first call puts
+    """True on a card spconv has no GEMM kernels for, prebuilt or from PTX (the module's docstring): the first call puts
     indice_conv_torch in place of spconv's ops.indice_conv, which spconv's functional module looks up at each call."""
     global _torch_products
     if _torch_products is None:
         from spconv.core_cc.cumm.common import CompileInfo
         cc = precision.profile().capability
-        _torch_products = cc is not None and not CompileInfo.arch_is_compiled_gemm(tuple(cc))
+        _torch_products = cc is not None and not CompileInfo.arch_is_compatible_gemm(tuple(cc))
         if _torch_products:
             spconv_ops.indice_conv = indice_conv_torch
     return _torch_products
