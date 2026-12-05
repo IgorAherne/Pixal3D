@@ -160,6 +160,24 @@ def picture_encoder(kind: str, folder: str) -> Any:
     return CLIPVisionModel(CLIPVisionConfig.from_pretrained(folder))
 
 
+def _vae(paths: Hi3DPaths, device: str) -> Any:
+    from sparc3d.models.autoencoders.config import load_sparconv_vae
+
+    vae = load_sparconv_vae(paths.weights / "vae", device=device)
+    native_convolutions(vae)
+    return vae
+
+
+def scheduler(paths: Hi3DPaths) -> Any:
+    from sparc3d.pipelines import loader
+
+    return loader.load_scheduler(paths.weights)
+
+
+# =====================================================================================================================
+# Hi3D's kernels on this card
+# =====================================================================================================================
+
 def on_card(model: Any) -> Any:
     """The loader's convert hook for Hi3D's two transformers (their weights on the card): the convolutions on the
     algorithm the card has kernels for (`native_convolutions`), the linears as int8 GEMMs (`int8_convert`)."""
@@ -276,18 +294,102 @@ def _int8mm() -> Any:
     return int8mm
 
 
-def _vae(paths: Hi3DPaths, device: str) -> Any:
-    from sparc3d.models.autoencoders.config import load_sparconv_vae
-
-    vae = load_sparconv_vae(paths.weights / "vae", device=device)
-    native_convolutions(vae)
-    return vae
+_kernels_chosen = False
 
 
-def scheduler(paths: Hi3DPaths) -> Any:
-    from sparc3d.pipelines import loader
+def _restore_spconv_choices(card: torch.device) -> None:
+    """spconv's kernel choices from this install's calibration record (sparc3d.ops.spconv_tuning), so that no
+    convolution of the first prop times its candidates and every session runs the same kernels."""
+    try:
+        from sparc3d.ops import spconv_tuning
 
-    return loader.load_scheduler(paths.weights)
+        from .. import calibration
+
+        restored = spconv_tuning.restore(calibration.section("spconv", card), card)
+    except Exception as exc:        # noqa: BLE001 - a record that cannot be read: spconv tunes as it did
+        print(f"[HI3D] spconv's kernel choices were not restored ({type(exc).__name__}: {str(exc)[:200]})", flush=True)
+        return
+    if restored:
+        print(f"[HI3D] {restored} spconv kernel choices restored from the calibration record", flush=True)
+
+
+def accelerate(device: str) -> None:
+    """Hi3D's sampler kernels, chosen once a process at its first pass (and spconv's kernel choices restored from
+    the calibration record), under Pixal3D's own switches as Pixal3D reads them: the fused elementwise chains
+    (sparc3d's SPARC3D_FUSED kernels) where PIXAL3D_FUSED is its default "rounded" (modules.fused.MODE), the int8
+    self- and cross-attention where PIXAL3D_SAGE is on (modules.sage.from_env): sparc3d's Triton kernel on sm_80+
+    cards, SageAttention's kernel for the card below (`old_card_attention`). Each checks itself on the card first and
+    stands down if that fails. The sampler's bit-identical savings (SPARC3D_FAST) are sparc3d's own default; the int8
+    GEMMs are chosen at load (`int8_convert`)."""
+    global _kernels_chosen
+    if _kernels_chosen:
+        return
+    _kernels_chosen = True
+    from sparc3d.nn import accel
+
+    from ..modules import fused, precision, sage
+
+    accel.FUSED = fused.MODE == "rounded" and precision.profile().triton
+    card = torch.device(device)
+    _restore_spconv_choices(card)
+    if card.type != "cuda":
+        return
+    if precision.profile().name != "ampere":
+        accel.self_attention = accel.cross_attention = old_card_attention
+        sage_runs = sage.from_env() and sage.ready(card)
+        print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL_INT8PV or sage.KERNEL}), the "
+              f"heads padded to {sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
+              + (" in fp32" if fp16_attention_crawls() else "")), flush=True)
+        return
+    if not sage.from_env():
+        return
+    from sparc3d.nn.sparse.attention import int8_attention
+
+    if int8_attention.install(device=card):
+        print("[HI3D] the transformer's self- and cross-attention run int8 (q, k) with fp16 P.V (PIXAL3D_SAGE)",
+              flush=True)
+    else:
+        print(f"[HI3D] int8 self-attention is off on this card: {int8_attention.state().get('why')}", flush=True)
+
+
+def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+    """The attention of one sequence on a card before the RTX 30xx (q [1, N, H, D], k and v [1, L, H, D], fp16):
+    SageAttention's kernel for the card where PIXAL3D_SAGE is on and it passed its checks there (modules/sage.py:
+    int8 Q.K^T - by dp4a on a GTX 10xx, on the tensor cores of an RTX 20xx -, and the P.V in int8 where the install's
+    race found that kernel faster on the card, as the flows' detail passes take it, else in fp32 / fp16; the RTX 30xx's
+    Hi3D runs an int8 Q.K^T too), the heads padded from Hi3D's 96 channels to the kernel's 128: zeros add nothing to q.k
+    nor to the answer's first channels, and q carries sqrt(128 / 96), so that the kernel's 1 / sqrt(128) is the
+    network's 1 / sqrt(96). Without it, on a GTX 10xx PyTorch's SDPA in fp32 (`fp32_attention`), elsewhere None:
+    the transformer's own SDPA."""
+    from ..modules import sage
+
+    d = q.shape[-1]
+    if (d <= sage.HEAD_DIM and min(q.shape[1], k.shape[1]) >= sage.MIN_TOKENS and sage.from_env()
+            and sage.ready(q.device)):
+        def padded(t: torch.Tensor, factor: float = 1.0) -> torch.Tensor:
+            out = t.new_zeros((*t.shape[:-1], sage.HEAD_DIM))
+            out[..., :d] = t * factor if factor != 1.0 else t
+            return out
+
+        return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v), int8pv=True)[..., :d]
+    return fp32_attention(q, k, v) if fp16_attention_crawls() else None
+
+
+def fp16_attention_crawls() -> bool:
+    """Whether PyTorch's fp16 SDPA is far too slow on this card for Hi3D's attention (the pascal profile: a GTX 10xx
+    computes fp16 in fp32), so that its fallback is SDPA in fp32 (`fp32_attention`)."""
+    from ..modules import precision
+
+    return precision.profile().name == "pascal"
+
+
+def fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """The attention of one sequence (q [1, N, H, D], k and v [1, L, H, D], fp16) by PyTorch's SDPA in fp32, the answer
+    in q's dtype: on a GTX 10xx its fp16 kernel takes twenty times as long (a GTX 1070, 13.4k tokens of 22 heads x 96:
+    11.9 s a call against 0.55 s)."""
+    out = F.scaled_dot_product_attention(q.float().transpose(1, 2), k.float().transpose(1, 2),
+                                         v.float().transpose(1, 2))
+    return out.transpose(1, 2).to(q.dtype)
 
 
 # =====================================================================================================================
@@ -486,104 +588,6 @@ def _pipeline(transformer: Any, steps: Any, device: str) -> Any:
                            transformer_1024=transformer)
     pipe._device = torch.device(device)
     return pipe
-
-
-_kernels_chosen = False
-
-
-def _restore_spconv_choices(card: torch.device) -> None:
-    """spconv's kernel choices from this install's calibration record (sparc3d.ops.spconv_tuning), so that no
-    convolution of the first prop times its candidates and every session runs the same kernels."""
-    try:
-        from sparc3d.ops import spconv_tuning
-
-        from .. import calibration
-
-        restored = spconv_tuning.restore(calibration.section("spconv", card), card)
-    except Exception as exc:        # noqa: BLE001 - a record that cannot be read: spconv tunes as it did
-        print(f"[HI3D] spconv's kernel choices were not restored ({type(exc).__name__}: {str(exc)[:200]})", flush=True)
-        return
-    if restored:
-        print(f"[HI3D] {restored} spconv kernel choices restored from the calibration record", flush=True)
-
-
-def accelerate(device: str) -> None:
-    """Hi3D's sampler kernels, chosen once a process at its first pass (and spconv's kernel choices restored from
-    the calibration record), under Pixal3D's own switches as Pixal3D reads them: the fused elementwise chains
-    (sparc3d's SPARC3D_FUSED kernels) where PIXAL3D_FUSED is its default "rounded" (modules.fused.MODE), the int8
-    self- and cross-attention where PIXAL3D_SAGE is on (modules.sage.from_env): sparc3d's Triton kernel on sm_80+
-    cards, SageAttention's kernel for the card below (`old_card_attention`). Each checks itself on the card first and
-    stands down if that fails. The sampler's bit-identical savings (SPARC3D_FAST) are sparc3d's own default; the int8
-    GEMMs are chosen at load (`int8_convert`)."""
-    global _kernels_chosen
-    if _kernels_chosen:
-        return
-    _kernels_chosen = True
-    from sparc3d.nn import accel
-
-    from ..modules import fused, precision, sage
-
-    accel.FUSED = fused.MODE == "rounded" and precision.profile().triton
-    card = torch.device(device)
-    _restore_spconv_choices(card)
-    if card.type != "cuda":
-        return
-    if precision.profile().name != "ampere":
-        accel.self_attention = accel.cross_attention = old_card_attention
-        sage_runs = sage.from_env() and sage.ready(card)
-        print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL_INT8PV or sage.KERNEL}), the "
-              f"heads padded to {sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
-              + (" in fp32" if fp16_attention_crawls() else "")), flush=True)
-        return
-    if not sage.from_env():
-        return
-    from sparc3d.nn.sparse.attention import int8_attention
-
-    if int8_attention.install(device=card):
-        print("[HI3D] the transformer's self- and cross-attention run int8 (q, k) with fp16 P.V (PIXAL3D_SAGE)",
-              flush=True)
-    else:
-        print(f"[HI3D] int8 self-attention is off on this card: {int8_attention.state().get('why')}", flush=True)
-
-
-def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
-    """The attention of one sequence on a card before the RTX 30xx (q [1, N, H, D], k and v [1, L, H, D], fp16):
-    SageAttention's kernel for the card where PIXAL3D_SAGE is on and it passed its checks there (modules/sage.py:
-    int8 Q.K^T - by dp4a on a GTX 10xx, on the tensor cores of an RTX 20xx -, and the P.V in int8 where the install's
-    race found that kernel faster on the card, as the flows' detail passes take it, else in fp32 / fp16; the RTX 30xx's
-    Hi3D runs an int8 Q.K^T too), the heads padded from Hi3D's 96 channels to the kernel's 128: zeros add nothing to q.k
-    nor to the answer's first channels, and q carries sqrt(128 / 96), so that the kernel's 1 / sqrt(128) is the
-    network's 1 / sqrt(96). Without it, on a GTX 10xx PyTorch's SDPA in fp32 (`fp32_attention`), elsewhere None:
-    the transformer's own SDPA."""
-    from ..modules import sage
-
-    d = q.shape[-1]
-    if (d <= sage.HEAD_DIM and min(q.shape[1], k.shape[1]) >= sage.MIN_TOKENS and sage.from_env()
-            and sage.ready(q.device)):
-        def padded(t: torch.Tensor, factor: float = 1.0) -> torch.Tensor:
-            out = t.new_zeros((*t.shape[:-1], sage.HEAD_DIM))
-            out[..., :d] = t * factor if factor != 1.0 else t
-            return out
-
-        return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v), int8pv=True)[..., :d]
-    return fp32_attention(q, k, v) if fp16_attention_crawls() else None
-
-
-def fp16_attention_crawls() -> bool:
-    """Whether PyTorch's fp16 SDPA is far too slow on this card for Hi3D's attention (the pascal profile: a GTX 10xx
-    computes fp16 in fp32), so that its fallback is SDPA in fp32 (`fp32_attention`)."""
-    from ..modules import precision
-
-    return precision.profile().name == "pascal"
-
-
-def fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """The attention of one sequence (q [1, N, H, D], k and v [1, L, H, D], fp16) by PyTorch's SDPA in fp32, the answer
-    in q's dtype: on a GTX 10xx its fp16 kernel takes twenty times as long (a GTX 1070, 13.4k tokens of 22 heads x 96:
-    11.9 s a call against 0.55 s)."""
-    out = F.scaled_dot_product_attention(q.float().transpose(1, 2), k.float().transpose(1, 2),
-                                         v.float().transpose(1, 2))
-    return out.transpose(1, 2).to(q.dtype)
 
 
 # The model calls of the parts, each one function (the engine's checks stand fakes in for them).
