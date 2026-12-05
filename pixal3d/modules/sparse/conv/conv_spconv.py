@@ -115,7 +115,7 @@ def indice_conv_torch(features, filters, indice_pairs, indice_pair_num, num_acti
     weight, summed into the output rows (fp32 rounding order apart, spconv's kernels' sums). The gathered rows, their
     product and the offsets' indices go through one set of buffers sized for the fullest offset: a fresh tensor of
     each offset's own size would leave the caching allocator a block of every size, and its reserve far above what
-    is allocated (a GTX 1070's Hi3D decode: 7.1 GB reserved for 3.8 GB allocated)."""
+    is allocated (nearly twice, in a Hi3D decode)."""
     if act_type is not None and act_type != spconv_ops.tv.gemm.Activation.None_:
         raise NotImplementedError("a fused activation")
     co, ci = filters.shape[0], filters.shape[-1]
