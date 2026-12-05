@@ -177,6 +177,12 @@ def path() -> str:
     return "" if config.SPCONV_ALGO == 'native' else "igemm"
 
 
+def runs_products() -> bool:
+    """Whether this card's spconv convolutions run as products on torch.mm (`path` "products"): Pixal3D's decoders
+    and shape encoder and Hi3D's networks alike."""
+    return path() == "products"
+
+
 def boxes_supported() -> bool:
     """Whether a decode on this backend can run in boxes (models/sc_vaes/chunked.py): its convolutions have a
     `subm_rows` that gives a row the whole table's bits."""
@@ -253,7 +259,7 @@ def build_pairs(conv, x: SparseTensor) -> LevelPairs:
         sc.stride, sc.padding, sc.dilation, sc.output_padding, subm=True, transpose=False, is_train=False)
     pair_fwd = res[2]
     n, kv = int(indices.shape[0]), int(pair_fwd.shape[0])
-    if path() == "products":
+    if runs_products():
         offsets = offset_lists(pair_fwd)
         del res, pair_fwd
         return LevelPairs(n, kv, offsets=offsets)
@@ -489,7 +495,7 @@ def subm_rows(conv, x: SparseTensor, rows: Any = None, reference: bool = False,
     features = x.feats if x.feats.is_contiguous() else x.feats.contiguous()
     index = _rows_index(rows, features.shape[0], features.device)
     pairs = level_pairs(conv, x)
-    if path() == "products":
+    if runs_products():
         if index is not None and index.shape[0] == 0:
             return features.new_empty((0, conv.out_channels))
         if fixed is not None and index is not None:
@@ -514,7 +520,7 @@ def whole_offset_products(conv, x: SparseTensor, prep: Any = None, floor: Option
     band (its rows from products_floor.band_from on). `prep`: what the convolution's input is made of the level's rows
     (a row-wise function: the up-block's norm and SiLU). Empty on the implicit GEMM and in the windows-everywhere
     mode."""
-    if path() != "products" or _window():
+    if not runs_products() or _window():
         return {}
     filters = conv.weight
     co, ci = filters.shape[0], filters.shape[-1]
@@ -606,7 +612,7 @@ def counts_at_least(conv, x: SparseTensor, floor: Optional[int] = None) -> bool:
     default): the whole table's own product calls are then all in the range where a padded box or slab call gives
     a row their bits (an offset without pairs makes no call on either side). True on the implicit GEMM (no row count
     matters there) and in the windows-everywhere mode."""
-    if path() != "products" or _window():
+    if not runs_products() or _window():
         return True
     if floor is None:
         floor = products_floor.floor_for("products", conv.weight.shape[-1], conv.weight.shape[0])

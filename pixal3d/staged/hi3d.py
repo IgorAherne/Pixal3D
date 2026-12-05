@@ -174,7 +174,7 @@ def native_convolutions(model: Any) -> int:
     decoders. The weights' layout is the same for every algorithm. Returns how many were switched."""
     from ..modules.sparse.conv import conv_spconv
 
-    if conv_spconv.path() != "products":
+    if not conv_spconv.runs_products():
         return 0
     from spconv.pytorch import ConvAlgo
     from spconv.pytorch.conv import SparseConvolution
@@ -648,7 +648,7 @@ def decode(vae: Any, coords: torch.Tensor, feats: torch.Tensor, index: int, devi
     from ..modules.sparse.conv import conv_spconv
 
     mesh = decode_and_extract(vae, coords, feats, STRUCTURES[index], budget_mib=budget_mib, device=device,
-                              products=conv_spconv.path() == "products")
+                              products=conv_spconv.runs_products())
     print(f"[HI3D] pass {index + 1}: {mesh.decoded_points:,} points decoded in {mesh.seconds['decode']:.1f} s, "
           f"{len(mesh.faces):,} faces in {mesh.seconds['extract']:.1f} s (card {mesh.peak_reserved_mib:,.0f} MiB of "
           f"{budget_mib:,.0f}, page-locked RAM {mesh.host_mib:,.0f} MiB)", flush=True)

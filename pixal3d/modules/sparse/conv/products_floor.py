@@ -456,7 +456,7 @@ def _products_here() -> bool:
     try:
         from . import conv_spconv
 
-        return conv_spconv.path() == "products"
+        return conv_spconv.runs_products()
     except Exception:       # noqa: BLE001 - spconv without its core: as the sweep would have measured it
         return True
 
@@ -852,7 +852,7 @@ def measure(device: Any, say: Callable[[str], None] = print, pause: Optional[Cal
     if products is None:
         from . import conv_spconv
 
-        products = conv_spconv.path() == "products"
+        products = conv_spconv.runs_products()
     base["card"] = torch.cuda.get_device_name(device)
     shapes: List[dict] = []
     budget, reach_budget = _big_budget(device), _reach_budget(device)

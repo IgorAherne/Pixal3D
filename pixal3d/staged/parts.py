@@ -547,15 +547,15 @@ def voxels_at(occupied: int, resolution: int) -> int:
 def decode_backend() -> str:
     """What this process's sparse decoders convolve on: "flex_gemm" (also any backend other than spconv: the
     figures that always stood for it), "spconv" (spconv's own GEMM kernels) or "spconv_torch" (spconv's
-    gather-scatter with the products on torch.mm, conv_spconv._products_in_torch: a card spconv has no prebuilt
-    kernels for). Asked at every call: the configuration may be changed by a test."""
+    gather-scatter with the products on torch.mm, conv_spconv.runs_products: a card spconv has no GEMM kernels
+    for). Asked at every call: the configuration may be changed by a test."""
     from ..modules.sparse import config as sparse_config
 
     if sparse_config.CONV != "spconv":
         return "flex_gemm"
     from ..modules.sparse.conv import conv_spconv
 
-    return "spconv_torch" if conv_spconv._products_in_torch() else "spconv"
+    return "spconv_torch" if conv_spconv.runs_products() else "spconv"
 
 
 def decode_figures() -> dict:

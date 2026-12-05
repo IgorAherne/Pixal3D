@@ -377,12 +377,13 @@ def whole_conv(conv: Any, x: sp.SparseTensor) -> torch.Tensor:
 
 
 def on_products() -> bool:
-    """Whether the convolutions are spconv's products on torch.mm (the cards without its GEMM kernels), where a
-    whole level's call holds a gathered copy and a product of the level for every offset."""
+    """Whether this module's convolutions (`backend` spconv) are spconv's products on torch.mm
+    (conv_spconv.runs_products), where a whole level's call holds a gathered copy and a product of the level for
+    every offset."""
     if not _spconv():
         return False
     from ...modules.sparse.conv import conv_spconv
-    return conv_spconv.path() == "products"
+    return conv_spconv.runs_products()
 
 
 def conv_window(conv: Any, window: int) -> int:
