@@ -56,6 +56,11 @@ PARTS = ("hi3d_cond", *[part for pair in zip(SAMPLE_PARTS, DECODE_PARTS) for par
 TRANSFORMERS = ("hi3d_t512", "hi3d_t1024", "hi3d_t1024")
 LATENT_LEVELS = 4                           # the shape latent's grid is the texture resolution / 16
 DECODE_MARGIN_MIB = 300     # under the cap: the caching allocator reserves up to ~100 MiB above the decode's budget
+# On spconv's products on torch.mm (a GTX 10xx) every offset of a convolution holds a gathered copy of its rows and
+# their product beside the piece, which the streamed decode's per-row costs (measured on the implicit GEMM) leave
+# out: a GTX 1070's last decodes reserved 1.27-1.36 times their budget (7,466 MiB of 5,737; 7,244 of 5,706; 7,410 of
+# 5,708; 7,428 of 5,449). Its budget is smaller there by a little more, so that the first attempt holds the cap.
+PRODUCTS_DECODE_SHARE = 1 / 1.40
 TIGHT_SHARE = 0.8           # the budget on the ladder's tight rung (an attempt that ran out of memory)
 
 ENTER = {"hi3d_cond": ("hi3d_dino", "hi3d_clip"), "hi3d_encode": ("shape_enc",),
@@ -533,7 +538,7 @@ def accelerate(device: str) -> None:
         sage_runs = sage.from_env() and sage.ready(card)
         print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL_INT8PV or sage.KERNEL}), the "
               f"heads padded to {sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
-              + (" in fp32" if precision.profile().name == "pascal" else "")), flush=True)
+              + (" in fp32" if fp16_attention_crawls() else "")), flush=True)
         return
     if not sage.from_env():
         return
@@ -555,7 +560,7 @@ def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tor
     nor to the answer's first channels, and q carries sqrt(128 / 96), so that the kernel's 1 / sqrt(128) is the
     network's 1 / sqrt(96). Without it, on a GTX 10xx PyTorch's SDPA in fp32 (`fp32_attention`), elsewhere None:
     the transformer's own SDPA."""
-    from ..modules import precision, sage
+    from ..modules import sage
 
     d = q.shape[-1]
     if (d <= sage.HEAD_DIM and min(q.shape[1], k.shape[1]) >= sage.MIN_TOKENS and sage.from_env()
@@ -566,7 +571,15 @@ def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tor
             return out
 
         return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v), int8pv=True)[..., :d]
-    return fp32_attention(q, k, v) if precision.profile().name == "pascal" else None
+    return fp32_attention(q, k, v) if fp16_attention_crawls() else None
+
+
+def fp16_attention_crawls() -> bool:
+    """Whether PyTorch's fp16 SDPA is far too slow on this card for Hi3D's attention (the pascal profile: a GTX 10xx
+    computes fp16 in fp32), so that its fallback is SDPA in fp32 (`fp32_attention`)."""
+    from ..modules import precision
+
+    return precision.profile().name == "pascal"
 
 
 def fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -702,6 +715,10 @@ def decode_budget(ctx: Any, mode: str) -> float:
         free, _ = torch.cuda.mem_get_info(device)
         cap = (free >> 20) + torch.cuda.memory_reserved(device) / 2**20 - getattr(ctx.loader, "safety_mib", 300)
     budget = cap - DECODE_MARGIN_MIB
+    from ..modules.sparse.conv import conv_spconv
+
+    if conv_spconv.path() == "products":
+        budget *= PRODUCTS_DECODE_SHARE
     return budget * TIGHT_SHARE if mode == "tight" else budget
 
 
@@ -822,10 +839,11 @@ ENCODE_BYTES_PER_VOXEL = 256        # the shape encoder's peak on the card per f
 #                                     on the boy (4.0 M voxels), the knight (6.9 M) and the dragon (9.4 M) at 1536;
 #                                     (flex_gemm), 203-211 on spconv's implicit GEMM (a tree's 22.7 M)
 WHOLE_ENCODE_BYTES_PER_VOXEL = 1024  # the whole-table forward's (953-958 measured), where nothing encodes in boxes
-# On spconv's products on torch.mm a window's rows and product stand beside the tables (a GTX 1070: 1,875 MiB at
-# 5.5 M voxels, 2,426 at 8.1 M, 4,865 at 21.9 M)
+# On spconv's products on torch.mm a window's rows and product stand beside the tables; a window has the rows of
+# the card's recorded floor where that is above lean_encode.CONV_WINDOW (a GTX 1070, its floor 1,160,440 rows:
+# 1,875 MiB at 5.5 M voxels, 2,426 at 8.1 M, 4,865 at 21.9 M)
 PRODUCTS_ENCODE_BYTES_PER_VOXEL = 200
-PRODUCTS_ENCODE_WINDOW_MIB = 1100
+PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW = 900
 
 
 def encode_mib(voxels: int) -> float:
@@ -835,7 +853,11 @@ def encode_mib(voxels: int) -> float:
     if not chunked.backend():
         return voxels * WHOLE_ENCODE_BYTES_PER_VOXEL / 2**20
     if chunked.on_products():
-        return voxels * PRODUCTS_ENCODE_BYTES_PER_VOXEL / 2**20 + PRODUCTS_ENCODE_WINDOW_MIB
+        from ..models.sc_vaes import lean_encode
+        from ..modules.sparse.conv import products_floor
+
+        window = max(lean_encode.CONV_WINDOW, products_floor.floor("products"))
+        return (voxels * PRODUCTS_ENCODE_BYTES_PER_VOXEL + window * PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW) / 2**20
     return voxels * ENCODE_BYTES_PER_VOXEL / 2**20
 
 
