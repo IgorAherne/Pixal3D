@@ -58,8 +58,9 @@ LATENT_LEVELS = 4                           # the shape latent's grid is the tex
 DECODE_MARGIN_MIB = 300     # under the cap: the caching allocator reserves up to ~100 MiB above the decode's budget
 # On spconv's products on torch.mm (a GTX 10xx) every offset of a convolution holds a gathered copy of its rows and
 # their product beside the piece, which the streamed decode's per-row costs (measured on the implicit GEMM) leave
-# out: a GTX 1070's last decodes reserved 1.27-1.36 times their budget (7,466 MiB of 5,737; 7,244 of 5,706; 7,410 of
-# 5,708; 7,428 of 5,449). Its budget is smaller there by a little more, so that the first attempt holds the cap.
+# out: a GTX 1070's last decodes reserved 7,466 MiB of a 5,737 budget, 7,410 of 5,708 (failing their first attempt
+# at the cap, passing on the tight rung), 7,428 of 5,449 and, at this share, 7,260 of 5,112 (the first attempt, under
+# a cap of 7,457).
 PRODUCTS_DECODE_SHARE = 1 / 1.40
 TIGHT_SHARE = 0.8           # the budget on the ladder's tight rung (an attempt that ran out of memory)
 
