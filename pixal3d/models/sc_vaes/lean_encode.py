@@ -29,12 +29,10 @@ reductions; the residual's add is the same elementwise sum. A single box (a smal
 calls. Measured bit-identical on the knight's and the boy's 1536 grids.
 
 On spconv (the cards below sm_80) the convolutions run on conv_spconv's pair tables instead: a box's own, a level's
-for the windows (chunked.conv_rows). On its implicit GEMM the latent is the reference's bit for bit (an RTX 2060
-SUPER, a tree's 5.7 M voxels at 768: 211 bytes a fine voxel against 953). On its products on torch.mm a whole
-level's call holds a gathered copy and a product of the level for every offset, so a level larger than a window is
-convolved in windows too (level_conv), none smaller than the shape's floor: the latent is then the reference's to
-rounding (a GTX 1070, 5.5 M voxels: 3 parts in 10,000 on average), where the reference's own forward stops at about
-6 M voxels on an 8 GB card.
+for the windows (chunked.conv_rows). On its implicit GEMM the latent is the reference's bit for bit. On its products
+on torch.mm a whole level's call holds a gathered copy and a product of the level for every offset, so a level
+larger than a window is convolved in windows too (level_conv), none smaller than the shape's floor, and the latent
+is the reference's to rounding (a row's sums rounded as its window's call rounds them).
 """
 
 from __future__ import annotations
@@ -150,9 +148,7 @@ def conv_into(conv: Any, x: sp.SparseTensor, acc: torch.Tensor) -> None:
         if n <= window:
             acc.add_(chunked.whole_conv(conv, x))
             return
-    for a in range(0, n, window):
-        b = min(n, a + window)
-        acc[a:b].add_(chunked.conv_rows(conv, x, slice(a, b)))
+    _each_window(conv, x, window, lambda rows, part: acc[rows].add_(part))
 
 
 def level_conv(conv: Any, x: sp.SparseTensor) -> torch.Tensor:
@@ -164,10 +160,25 @@ def level_conv(conv: Any, x: sp.SparseTensor) -> torch.Tensor:
     if not chunked.on_products() or n <= window:
         return chunked.whole_conv(conv, x)
     out = torch.empty((n, conv.weight.shape[0]), dtype=x.feats.dtype, device=x.feats.device)
-    for a in range(0, n, window):
-        b = min(n, a + window)
-        out[a:b] = chunked.conv_rows(conv, x, slice(a, b))
+    _each_window(conv, x, window, out.__setitem__)
     return out
+
+
+def _each_window(conv: Any, x: sp.SparseTensor, window: int, take: Callable[[slice, torch.Tensor], Any]) -> None:
+    """take(rows, conv's output of those rows) for each window of `window` rows of the level x, in order (each
+    output let go before the next window's call)."""
+    n = x.feats.shape[0]
+    for a in range(0, n, window):
+        rows = slice(a, min(n, a + window))
+        take(rows, chunked.conv_rows(conv, x, rows))
+
+
+def products_window() -> int:
+    """The rows of the widest window the encoder's convolutions take on spconv's products (chunked.conv_window):
+    CONV_WINDOW, or the card's class floor (products_floor.floor) where that is higher."""
+    from ...modules.sparse.conv import products_floor
+
+    return max(CONV_WINDOW, products_floor.floor("products"))
 
 
 def skip_means(feats: torch.Tensor, groups: int) -> torch.Tensor:

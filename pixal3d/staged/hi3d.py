@@ -862,15 +862,13 @@ def _grid(store: Any, prop: Any, mesh: dict, resolution: int) -> tuple[torch.Ten
     return dual_grid(mesh["vertices"], mesh["faces"], resolution)
 
 
-ENCODE_BYTES_PER_VOXEL = 256        # the shape encoder's peak on the card per fine voxel beside its weights, the fine
-#                                     level encoded in boxes (models/sc_vaes/lean_encode.py): 216 measured on an RTX
-#                                     3060 (flex_gemm, a knight's 6.9 M voxels at 1536)
-WHOLE_ENCODE_BYTES_PER_VOXEL = 1024  # the whole-table forward's (958 measured), where nothing encodes in boxes
-# On spconv's products on torch.mm a window's gathered rows and their product stand beside the tables; a window has
-# the rows of the card's recorded floor where that is above lean_encode.CONV_WINDOW (a GTX 1070: floor 1,160,440
-# rows, 4,952 MiB measured at 22.4 M voxels)
-PRODUCTS_ENCODE_BYTES_PER_VOXEL = 200
-PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW = 900
+# The shape encoder's peak on the card beside its weights, as each backend encodes (models/sc_vaes/lean_encode.py):
+ENCODE_BYTES_PER_VOXEL = 256                # a fine voxel, the fine level in boxes (216 measured)
+WHOLE_ENCODE_BYTES_PER_VOXEL = 1024         # a fine voxel, the whole-table forward where nothing encodes in boxes
+#                                             (958 measured)
+PRODUCTS_ENCODE_BYTES_PER_VOXEL = 200       # a fine voxel, the boxes on spconv's products on torch.mm, plus
+PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW = 900  # a row of the widest window (lean_encode.products_window): its gathered
+#                                             rows and their product
 
 
 def encode_mib(voxels: int) -> float:
@@ -881,10 +879,9 @@ def encode_mib(voxels: int) -> float:
         return voxels * WHOLE_ENCODE_BYTES_PER_VOXEL / 2**20
     if chunked.on_products():
         from ..models.sc_vaes import lean_encode
-        from ..modules.sparse.conv import products_floor
 
-        window = max(lean_encode.CONV_WINDOW, products_floor.floor("products"))
-        return (voxels * PRODUCTS_ENCODE_BYTES_PER_VOXEL + window * PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW) / 2**20
+        return (voxels * PRODUCTS_ENCODE_BYTES_PER_VOXEL
+                + lean_encode.products_window() * PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW) / 2**20
     return voxels * ENCODE_BYTES_PER_VOXEL / 2**20
 
 
