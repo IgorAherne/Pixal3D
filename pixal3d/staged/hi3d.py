@@ -177,6 +177,9 @@ def scheduler(paths: Hi3DPaths) -> Any:
 # =====================================================================================================================
 # Hi3D's kernels on this card
 # =====================================================================================================================
+# Each choice asks the module that owns it: spconv's algorithm conv_spconv.runs_products, the int8 GEMMs
+# int8mm.gemm_path (settled by int8.available's check on the card), the attention the precision profile and
+# modules/sage.py.
 
 def on_card(model: Any) -> Any:
     """The loader's convert hook for Hi3D's two transformers (their weights on the card): the convolutions on the
@@ -186,10 +189,10 @@ def on_card(model: Any) -> Any:
 
 
 def native_convolutions(model: Any) -> int:
-    """Every spconv convolution of `model` on spconv's Native algorithm where spconv holds no prebuilt GEMM kernels
-    for the card (a GTX 10xx: its implicit GEMM would be compiled at run time through NVRTC, which cannot work from
-    the wheel). conv_spconv's products on torch.mm then take each kernel offset's product, as for Pixal3D's own
-    decoders. The weights' layout is the same for every algorithm. Returns how many were switched."""
+    """Every spconv convolution of `model` on spconv's Native algorithm where the card's convolutions are
+    conv_spconv's products on torch.mm (conv_spconv.runs_products: spconv has no GEMM kernels for the card), which
+    then take each kernel offset's product, as for Pixal3D's own decoders. The weights' layout is the same for every
+    algorithm. Returns how many were switched."""
     from ..modules.sparse.conv import conv_spconv
 
     if not conv_spconv.runs_products():
@@ -269,23 +272,33 @@ class OldCardGemms:
             return ok, why
         g = torch.Generator(device=device).manual_seed(0)
         for k, n in OldCardGemms.WIDTHS:
-            x = torch.randn((300, k), device=device, generator=g).half()
-            w = torch.randn((n, k), device=device, generator=g) * 0.05
-            b = torch.randn((n,), device=device, generator=g)
-            xq, xs = OldCardGemms.quantize_rows(x)
-            rq, rs = int8mm.quantize_rows_torch(x)
-            if not (torch.equal(xq, rq) and torch.equal(xs, rs)):
-                return False, f"the quantiser differs from the torch reference at K = {k}"
-            wq, ws = int8mm.quantize_weight(w)
-            for gelu in (False, True):
-                exact = int8mm.int8_linear((xq, xs), wq, ws, b, gelu=gelu, out_dtype=torch.float32)
-                worst, _ = int8mm.within(exact, int8mm.reference(xq, xs, wq, ws, b, gelu),
-                                         int8mm.reference_mag(xq, xs, wq, ws, b), gelu=gelu)
-                if worst > 1.0:
-                    return False, f"the GEMM at K = {k}, N = {n} (gelu={gelu}) is {worst:.2f}x its bound off"
-                if not torch.equal(OldCardGemms.gemm(xq, xs, wq, ws, b, gelu=gelu), exact.half()):
-                    return False, f"the GEMM's fp16 output at K = {k}, N = {n} is not its fp32 output rounded"
+            why = OldCardGemms._problem_at(int8mm, k, n, device, g)
+            if why:
+                return False, why
         return True, ""
+
+    @staticmethod
+    def _problem_at(int8mm: Any, k: int, n: int, device: torch.device, g: torch.Generator) -> str:
+        """What is wrong at the layer width (K, N) on random rows from `g`: the quantiser against the torch
+        reference, the GEMM against its bound (with and without GELU), its fp16 output against its fp32 output
+        rounded; "" when nothing is."""
+        x = torch.randn((300, k), device=device, generator=g).half()
+        w = torch.randn((n, k), device=device, generator=g) * 0.05
+        b = torch.randn((n,), device=device, generator=g)
+        xq, xs = OldCardGemms.quantize_rows(x)
+        rq, rs = int8mm.quantize_rows_torch(x)
+        if not (torch.equal(xq, rq) and torch.equal(xs, rs)):
+            return f"the quantiser differs from the torch reference at K = {k}"
+        wq, ws = int8mm.quantize_weight(w)
+        for gelu in (False, True):
+            exact = int8mm.int8_linear((xq, xs), wq, ws, b, gelu=gelu, out_dtype=torch.float32)
+            worst, _ = int8mm.within(exact, int8mm.reference(xq, xs, wq, ws, b, gelu),
+                                     int8mm.reference_mag(xq, xs, wq, ws, b), gelu=gelu)
+            if worst > 1.0:
+                return f"the GEMM at K = {k}, N = {n} (gelu={gelu}) is {worst:.2f}x its bound off"
+            if not torch.equal(OldCardGemms.gemm(xq, xs, wq, ws, b, gelu=gelu), exact.half()):
+                return f"the GEMM's fp16 output at K = {k}, N = {n} is not its fp32 output rounded"
+        return ""
 
 
 def _int8mm() -> Any:
@@ -327,7 +340,7 @@ def accelerate(device: str) -> None:
     _kernels_chosen = True
     from sparc3d.nn import accel
 
-    from ..modules import fused, precision, sage
+    from ..modules import fused, precision
 
     accel.FUSED = fused.MODE == "rounded" and precision.profile().triton
     card = torch.device(device)
@@ -335,12 +348,27 @@ def accelerate(device: str) -> None:
     if card.type != "cuda":
         return
     if precision.profile().name != "ampere":
-        accel.self_attention = accel.cross_attention = old_card_attention
-        sage_runs = sage.from_env() and sage.ready(card)
-        print("[HI3D] the transformer's attention: " + (f"SageAttention ({sage.KERNEL_INT8PV or sage.KERNEL}), the "
-              f"heads padded to {sage.HEAD_DIM} channels" if sage_runs else "PyTorch's SDPA"
-              + (" in fp32" if fp16_attention_crawls() else "")), flush=True)
-        return
+        _install_old_card_attention(accel, card)
+    else:
+        _install_int8_attention(card)
+
+
+def _install_old_card_attention(accel: Any, card: torch.device) -> None:
+    """The transformer's self- and cross-attention through `old_card_attention`, and one line naming its kernel."""
+    from ..modules import sage
+
+    accel.self_attention = accel.cross_attention = old_card_attention
+    if sage.from_env() and sage.ready(card):
+        kernel = f"SageAttention ({sage.KERNEL_INT8PV or sage.KERNEL}), the heads padded to {sage.HEAD_DIM} channels"
+    else:
+        kernel = "PyTorch's SDPA" + (" in fp32" if fp16_attention_crawls() else "")
+    print(f"[HI3D] the transformer's attention: {kernel}", flush=True)
+
+
+def _install_int8_attention(card: torch.device) -> None:
+    """sparc3d's int8 self- and cross-attention (its Triton kernel, sm_80 on) where PIXAL3D_SAGE is on."""
+    from ..modules import sage
+
     if not sage.from_env():
         return
     from sparc3d.nn.sparse.attention import int8_attention
@@ -354,25 +382,27 @@ def accelerate(device: str) -> None:
 
 def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
     """The attention of one sequence on a card before the RTX 30xx (q [1, N, H, D], k and v [1, L, H, D], fp16):
-    SageAttention's kernel for the card where PIXAL3D_SAGE is on and it passed its checks there (modules/sage.py:
-    int8 Q.K^T - by dp4a on a GTX 10xx, on the tensor cores of an RTX 20xx -, and the P.V in int8 where the install's
-    race found that kernel faster on the card, as the flows' detail passes take it, else in fp32 / fp16; the RTX 30xx's
-    Hi3D runs an int8 Q.K^T too), the heads padded from Hi3D's 96 channels to the kernel's 128: zeros add nothing to q.k
-    nor to the answer's first channels, and q carries sqrt(128 / 96), so that the kernel's 1 / sqrt(128) is the
-    network's 1 / sqrt(96). Without it, on a GTX 10xx PyTorch's SDPA in fp32 (`fp32_attention`), elsewhere None:
-    the transformer's own SDPA."""
+    SageAttention's kernel for the card (modules/sage.py; its P.V in int8 where the install's race chose that kernel)
+    where PIXAL3D_SAGE is on and it passed its checks there, the heads padded from Hi3D's 96 channels to the kernel's
+    sage.HEAD_DIM: zeros add nothing to q.k nor to the answer's first channels, and q carries sqrt(HEAD_DIM / 96), so
+    that the kernel's 1 / sqrt(HEAD_DIM) is the network's 1 / sqrt(96). Without it, PyTorch's SDPA in fp32 where
+    fp16 crawls (`fp32_attention`), elsewhere None: the transformer's own SDPA."""
     from ..modules import sage
 
     d = q.shape[-1]
     if (d <= sage.HEAD_DIM and min(q.shape[1], k.shape[1]) >= sage.MIN_TOKENS and sage.from_env()
             and sage.ready(q.device)):
-        def padded(t: torch.Tensor, factor: float = 1.0) -> torch.Tensor:
-            out = t.new_zeros((*t.shape[:-1], sage.HEAD_DIM))
-            out[..., :d] = t * factor if factor != 1.0 else t
-            return out
-
-        return sage.attention(padded(q, (sage.HEAD_DIM / d) ** 0.5), padded(k), padded(v), int8pv=True)[..., :d]
+        q_scale = (sage.HEAD_DIM / d) ** 0.5
+        return sage.attention(_padded_heads(q, sage.HEAD_DIM, q_scale), _padded_heads(k, sage.HEAD_DIM),
+                              _padded_heads(v, sage.HEAD_DIM), int8pv=True)[..., :d]
     return fp32_attention(q, k, v) if fp16_attention_crawls() else None
+
+
+def _padded_heads(t: torch.Tensor, width: int, factor: float = 1.0) -> torch.Tensor:
+    """t [..., d] times `factor` in the first d channels of a zero table [..., width]."""
+    out = t.new_zeros((*t.shape[:-1], width))
+    out[..., :t.shape[-1]] = t * factor if factor != 1.0 else t
+    return out
 
 
 def fp16_attention_crawls() -> bool:
@@ -385,8 +415,7 @@ def fp16_attention_crawls() -> bool:
 
 def fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """The attention of one sequence (q [1, N, H, D], k and v [1, L, H, D], fp16) by PyTorch's SDPA in fp32, the answer
-    in q's dtype: on a GTX 10xx its fp16 kernel takes twenty times as long (a GTX 1070, 13.4k tokens of 22 heads x 96:
-    11.9 s a call against 0.55 s)."""
+    in q's dtype: on a GTX 10xx its fp16 kernel takes about twenty times as long."""
     out = F.scaled_dot_product_attention(q.float().transpose(1, 2), k.float().transpose(1, 2),
                                          v.float().transpose(1, 2))
     return out.transpose(1, 2).to(q.dtype)
