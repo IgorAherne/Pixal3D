@@ -74,10 +74,41 @@ _spare: dict[tuple[int, bool], list[torch.Tensor]] = {}     # slot buffers of cl
 _spare_lock = threading.Lock()
 
 
+def _psutil_ram() -> tuple[int, int]:
+    memory = psutil.virtual_memory()
+    return int(memory.total), int(memory.available)
+
+
+_ram_reader: Callable[[], tuple[int, int] | None] = _psutil_ram
+
+
+def read_ram_with(reader: Callable[[], tuple[int, int] | None] | None) -> None:
+    """Who tells the engine the PC's RAM: `reader()` -> (total bytes, bytes still free), or None where it cannot
+    tell (psutil answers then); None puts psutil back. An embedding program hands in its own reader: inside a
+    container psutil reads the host's memory, not the container's limit."""
+    global _ram_reader
+    _ram_reader = reader or _psutil_ram
+
+
+def _ram() -> tuple[int, int]:
+    found = _ram_reader()
+    return found if found is not None else _psutil_ram()
+
+
+def ram_total() -> int:
+    """Bytes of RAM this PC (or the container the engine runs in) has."""
+    return _ram()[0]
+
+
+def ram_available() -> int:
+    """Bytes of RAM that can still be handed out without the page file."""
+    return _ram()[1]
+
+
 def ram_defaults() -> tuple[int, int]:
     """(ram_mib, slot_mib) for this PC: a RAM cache of min(768, 5% of the RAM) MiB and slots of 256 MiB; on a PC
     with 16 GiB or less a cache of 256 MiB and slots of 128 MiB."""
-    total = int(psutil.virtual_memory().total)
+    total = ram_total()
     if total <= 16 * GIB:
         return 256, 128
     return min(768, total // 20 // MIB), 256
@@ -86,11 +117,6 @@ def ram_defaults() -> tuple[int, int]:
 def _free_bytes(folder: Path) -> int:
     """Free bytes on the drive of a folder."""
     return int(shutil.disk_usage(folder).free)
-
-
-def _ram_available() -> int:
-    """Bytes of RAM Windows can still hand out without the page file."""
-    return int(psutil.virtual_memory().available)
 
 
 def _plain(name: Any, what: str) -> str:
@@ -959,7 +985,7 @@ class PropStore:
         if job.error is not None:
             item.stays_in_ram = True
             self._warn("spill", f"{item.key} of {item.prop.id} stays in RAM: {job.error[1]}", item.prop.id, item.key)
-            if _ram_available() < RAM_FLOOR:
+            if ram_available() < RAM_FLOOR:
                 self._fail(item.prop, DISK_MESSAGE, "disk")
             return
         item.on_disk, item.file_bytes = True, job.result

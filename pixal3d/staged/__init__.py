@@ -24,6 +24,7 @@ __attributes = {
     'PARTS': 'types',
     'NetworkLoader': 'loader',
     'PropStore': 'store',
+    'read_ram_with': 'store',
 }
 
 __all__ = list(__attributes.keys())
@@ -45,4 +46,4 @@ if __name__ == '__main__':
     from .types import (EngineOptions, Hooks, PropRequest, Prepared, DecodedMesh, Event, PropFailed, Cancelled,
                         BatchBroken, PARTS)
     from .loader import NetworkLoader
-    from .store import PropStore
+    from .store import PropStore, read_ram_with

@@ -1009,12 +1009,12 @@ class _Prefetcher:
         a few seconds later (the finish steps let a mesh's trees go): the file is read then, instead of cold by
         the load that comes."""
         try:
-            import psutil
+            from .store import ram_available
 
             size = file.stat().st_size
             self._tell(bytes=size)
             waited = time.monotonic()
-            while psutil.virtual_memory().available < size + PREFETCH_SPARE_BYTES:
+            while ram_available() < size + PREFETCH_SPARE_BYTES:
                 if self._serial != serial:
                     return "stopped"
                 if time.monotonic() - waited >= PREFETCH_RAM_WAIT_S:

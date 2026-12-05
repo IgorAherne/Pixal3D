@@ -870,11 +870,11 @@ def card_limits(ctx: PartContext) -> tuple[int, int] | None:
 
 
 def ram_available_mib() -> int | None:
-    """RAM Windows can still hand out, or None where it cannot be asked."""
+    """RAM that can still be handed out (store.ram_available), or None where it cannot be asked."""
     try:
-        import psutil
+        from .store import ram_available
 
-        return int(psutil.virtual_memory().available) >> 20
+        return ram_available() >> 20
     except Exception:
         return None
 
