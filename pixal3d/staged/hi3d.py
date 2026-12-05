@@ -56,12 +56,6 @@ PARTS = ("hi3d_cond", *[part for pair in zip(SAMPLE_PARTS, DECODE_PARTS) for par
 TRANSFORMERS = ("hi3d_t512", "hi3d_t1024", "hi3d_t1024")
 LATENT_LEVELS = 4                           # the shape latent's grid is the texture resolution / 16
 DECODE_MARGIN_MIB = 300     # under the cap: the caching allocator reserves up to ~100 MiB above the decode's budget
-# On spconv's products on torch.mm (a GTX 10xx) every offset of a convolution holds a gathered copy of its rows and
-# their product beside the piece, which the streamed decode's per-row costs (measured on the implicit GEMM) leave
-# out: a GTX 1070's last decodes reserved 7,466 MiB of a 5,737 budget, 7,410 of 5,708 (failing their first attempt
-# at the cap, passing on the tight rung), 7,428 of 5,449 and, at this share, 7,260 of 5,112 (the first attempt, under
-# a cap of 7,457).
-PRODUCTS_DECODE_SHARE = 1 / 1.40
 TIGHT_SHARE = 0.8           # the budget on the ladder's tight rung (an attempt that ran out of memory)
 
 ENTER = {"hi3d_cond": ("hi3d_dino", "hi3d_clip"), "hi3d_encode": ("shape_enc",),
@@ -646,11 +640,15 @@ def sample(transformer: Any, steps: Any, cond_tokens: torch.Tensor, coords: torc
 def decode(vae: Any, coords: torch.Tensor, feats: torch.Tensor, index: int, device: str,
            budget_mib: float) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Pass `index`'s latents decoded and the mesh extracted within `budget_mib` of the card (sparc3d's streamed
-    decode: what does not fit goes through page-locked RAM): (vertices [V, 3] float64 in the decode's unit frame,
-    faces [F, 3] int64, the decode's grid-to-unit matrix [4, 4] float64)."""
+    decode: what does not fit goes through page-locked RAM; on spconv's products, the pieces sized for the products'
+    own memory too): (vertices [V, 3] float64 in the decode's unit frame, faces [F, 3] int64, the decode's
+    grid-to-unit matrix [4, 4] float64)."""
     from sparc3d.pipelines.streamed_decode import decode_and_extract
 
-    mesh = decode_and_extract(vae, coords, feats, STRUCTURES[index], budget_mib=budget_mib, device=device)
+    from ..modules.sparse.conv import conv_spconv
+
+    mesh = decode_and_extract(vae, coords, feats, STRUCTURES[index], budget_mib=budget_mib, device=device,
+                              products=conv_spconv.path() == "products")
     print(f"[HI3D] pass {index + 1}: {mesh.decoded_points:,} points decoded in {mesh.seconds['decode']:.1f} s, "
           f"{len(mesh.faces):,} faces in {mesh.seconds['extract']:.1f} s (card {mesh.peak_reserved_mib:,.0f} MiB of "
           f"{budget_mib:,.0f}, page-locked RAM {mesh.host_mib:,.0f} MiB)", flush=True)
@@ -716,10 +714,6 @@ def decode_budget(ctx: Any, mode: str) -> float:
         free, _ = torch.cuda.mem_get_info(device)
         cap = (free >> 20) + torch.cuda.memory_reserved(device) / 2**20 - getattr(ctx.loader, "safety_mib", 300)
     budget = cap - DECODE_MARGIN_MIB
-    from ..modules.sparse.conv import conv_spconv
-
-    if conv_spconv.path() == "products":
-        budget *= PRODUCTS_DECODE_SHARE
     return budget * TIGHT_SHARE if mode == "tight" else budget
 
 
@@ -835,14 +829,13 @@ def _grid(store: Any, prop: Any, mesh: dict, resolution: int) -> tuple[torch.Ten
     return dual_grid(mesh["vertices"], mesh["faces"], resolution)
 
 
-ENCODE_BYTES_PER_VOXEL = 256        # the shape encoder's peak on the card per fine voxel beside its weights: 203-216
-#                                     bytes measured with the fine level encoded in boxes (models/sc_vaes/lean_encode.py)
-#                                     on the boy (4.0 M voxels), the knight (6.9 M) and the dragon (9.4 M) at 1536;
-#                                     (flex_gemm), 203-211 on spconv's implicit GEMM (a tree's 22.7 M)
-WHOLE_ENCODE_BYTES_PER_VOXEL = 1024  # the whole-table forward's (953-958 measured), where nothing encodes in boxes
-# On spconv's products on torch.mm a window's rows and product stand beside the tables; a window has the rows of
-# the card's recorded floor where that is above lean_encode.CONV_WINDOW (a GTX 1070, its floor 1,160,440 rows:
-# 1,875 MiB at 5.5 M voxels, 2,426 at 8.1 M, 4,865 at 21.9 M)
+ENCODE_BYTES_PER_VOXEL = 256        # the shape encoder's peak on the card per fine voxel beside its weights, the fine
+#                                     level encoded in boxes (models/sc_vaes/lean_encode.py): 216 measured on an RTX
+#                                     3060 (flex_gemm, a knight's 6.9 M voxels at 1536)
+WHOLE_ENCODE_BYTES_PER_VOXEL = 1024  # the whole-table forward's (958 measured), where nothing encodes in boxes
+# On spconv's products on torch.mm a window's gathered rows and their product stand beside the tables; a window has
+# the rows of the card's recorded floor where that is above lean_encode.CONV_WINDOW (a GTX 1070: floor 1,160,440
+# rows, 4,952 MiB measured at 22.4 M voxels)
 PRODUCTS_ENCODE_BYTES_PER_VOXEL = 200
 PRODUCTS_ENCODE_BYTES_PER_WINDOW_ROW = 900
 

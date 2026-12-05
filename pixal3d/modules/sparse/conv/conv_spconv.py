@@ -112,7 +112,10 @@ def indice_conv_torch(features, filters, indice_pairs, indice_pair_num, num_acti
                       algo=None, timer=None, bias=None, act_alpha=0.0, act_beta=0.0, act_type=None):
     """spconv's gather - product - scatter convolution (ops.indice_conv, its Native algorithm) with the products on
     torch.mm: for every kernel offset, the rows that offset pairs times the offset's [Ci, Co] slice of the KRSC
-    weight, summed into the output rows (fp32 rounding order apart, spconv's kernels' sums)."""
+    weight, summed into the output rows (fp32 rounding order apart, spconv's kernels' sums). The gathered rows, their
+    product and the offsets' indices go through one set of buffers sized for the fullest offset: a fresh tensor of
+    each offset's own size would leave the caching allocator a block of every size, and its reserve far above what
+    is allocated (a GTX 1070's Hi3D decode: 7.1 GB reserved for 3.8 GB allocated)."""
     if act_type is not None and act_type != spconv_ops.tv.gemm.Activation.None_:
         raise NotImplementedError("a fused activation")
     co, ci = filters.shape[0], filters.shape[-1]
@@ -120,17 +123,22 @@ def indice_conv_torch(features, filters, indice_pairs, indice_pair_num, num_acti
     kv = w.shape[1]
     centre = kv // 2
     counts = indice_pair_num.tolist()                       # the host sync spconv's own path has
+    if subm:
+        counts = [counts[kv - i - 1] if i > centre else n for i, n in enumerate(counts)]   # (the far half mirrors)
+        counts[centre] = 0
     pair_in, pair_out = indice_pairs[int(inverse)], indice_pairs[int(not inverse)]
     out = torch.mm(features, w[:, centre].t()) if subm else features.new_zeros((num_activate_out, co))
+    most = max(counts, default=0)
+    if most > 0:
+        rows = features.new_empty((most, ci))
+        product = features.new_empty((most, co))
+        index_in = torch.empty(most, dtype=torch.long, device=features.device)
+        index_out = torch.empty(most, dtype=torch.long, device=features.device)
     for i, n in enumerate(counts):
-        if subm and i == centre:
-            continue
-        if subm and i > centre:                             # a subm's far half mirrors the near half's pairs
-            n = counts[kv - i - 1]
         if n <= 0:
             continue
-        rows = features.index_select(0, pair_in[i, :n].long())
-        out.index_add_(0, pair_out[i, :n].long(), torch.mm(rows, w[:, i].t()))
+        torch.index_select(features, 0, index_in[:n].copy_(pair_in[i, :n]), out=rows[:n])
+        out.index_add_(0, index_out[:n].copy_(pair_out[i, :n]), torch.mm(rows[:n], w[:, i].t(), out=product[:n]))
     if bias is not None:
         out += bias
     return out
