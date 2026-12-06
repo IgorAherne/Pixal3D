@@ -233,10 +233,14 @@ def run_command_with_retry(cmd: str, desc: Optional[str] = None, max_retries: in
     if "pip install" in cmd and "--progress-bar" not in cmd:
         cmd += " --progress-bar=on"
 
-    # Spellcast3D's tested versions (its constraints file): pip runs --isolated here, deaf to PIP_CONSTRAINT
+    # Spellcast3D's tested versions (its constraints file) and those of the packages that build a source package
+    # (its build constraints): pip runs --isolated here, deaf to PIP_CONSTRAINT and PIP_BUILD_CONSTRAINT
     constraint = os.environ.get("SPELLCAST_PIP_CONSTRAINT", "")
     if "pip install" in cmd and constraint and os.path.isfile(constraint):
         cmd += f' -c "{constraint}"'
+    build_constraint = os.environ.get("SPELLCAST_PIP_BUILD_CONSTRAINT", "")
+    if "pip install" in cmd and build_constraint and os.path.isfile(build_constraint):
+        cmd += f' --build-constraint "{build_constraint}"'
 
     for attempt in range(max_retries):
         try:
@@ -611,7 +615,8 @@ def install_dependencies(args):
         general_deps = [
             "imageio==2.37.2", "imageio-ffmpeg==0.6.0", "tqdm==4.67.1", "easydict==1.13",
             "opencv-python-headless==4.12.0.88", "ninja", "trimesh==4.10.1",
-            "transformers==4.57.3", "gradio==6.0.1", "tensorboard", "pandas", "lpips",
+            "transformers==4.57.3", "gradio==6.14.0", "gradio_client==2.5.0", "hf-gradio==0.4.1",
+            "tensorboard", "pandas", "lpips",
             "zstandard==0.25.0", "kornia==0.8.2", "timm==1.0.22", "diffusers==0.37.1",
             "plyfile==1.1.3", "huggingface_hub", "accelerate==1.13.0", "psutil", "scipy",
             "nest_asyncio", "einops", "triton-windows==3.4.0.post21",
