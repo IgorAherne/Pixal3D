@@ -56,9 +56,11 @@ ENTER = {"d3d_cond": (ENCODER,), **{part: (NETWORKS[stage],) for part, stage in 
 WANTS = {part: ("d3d_cond",) for part in (*STAGE_PARTS, RETREAT_PART)}
 PRODUCES = {"d3d_cond": ("d3d_cond",)}
 
-# A stage's sampling on the card (the lean forward, its skips in page-locked RAM): what PyTorch reserves at its peak
-# beside nothing else, the weights included (2,381 MiB a stage), as one rule of the tokens. Measured in the engine
-# on the RTX 3060 (the Boy at 1536, 55.3 k tokens, and the mech, 103.5 k), with the allocator's margin on top.
+# A stage part on the card (the lean forward, its skips in page-locked RAM, then marching cubes): what it needs at
+# its peak beside nothing else, the weights included (2,381 MiB a stage), as one rule of the tokens. Measured in the
+# engine on an RTX 3060 under a 7,168 MiB cap: allocated 4,739 MiB at 44.6 k tokens, 5,063-5,101 at 55-57 k (the
+# 1024 and 1536 stages alike), and 103.5 k ran out of memory at 6,659 allocated; the rule lies 8-9 % above them,
+# the allocator's fragmentation under the cap.
 STAGE_BASE_MIB = 3_500
 STAGE_KIB_PER_TOKEN = 37.0
 STAGE_WEIGHTS_MIB = 2_381                   # where the loader cannot tell (refine.hand_over's room)
