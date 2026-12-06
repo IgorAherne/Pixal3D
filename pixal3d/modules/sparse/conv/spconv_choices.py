@@ -12,7 +12,7 @@ before the first convolution of a process (`restore`, called by conv_spconv at i
 is timed while the artist works, and every process runs the same kernels.
 
     record = calibrate(device)      # {"ok", "arch", "entries": [{"key", "algo", "splitk"}], "shapes", ...}
-    restored = restore(device)      # the number of choices put back from this install's record (0: none)
+    in_force = restore(device)      # whether this install's recorded choices are in spconv's cache
 
 A choice names one of spconv's prebuilt kernels by its descriptor's string; spconv 2.3's C++ tuner keeps its
 choices where Python cannot read or set them, so both functions switch the convolutions to spconv's Python path
@@ -131,64 +131,87 @@ def _shell(rows: int, channels: int, dtype: torch.dtype, device: torch.device, s
     return spconv.SparseConvTensor(feats, coords, [side, side, side], 1)
 
 
-def restore_section(record: Optional[dict]) -> int:
-    """Put a record section's choices into spconv's cache (those not there yet): the number put back. Nothing for
-    no section, one made on another card architecture, or no spconv."""
+def _section_choices(record: Optional[dict]) -> Optional[tuple[Any, dict[tuple, Any]]]:
+    """spconv's tuner and a record section's choices for this card ({cache key: choice}, of the entries naming one
+    of this spconv's kernels). None for no section, one made on another card architecture, or no spconv."""
     if not record or not record.get("ok") or not record.get("entries"):
-        return 0
+        return None
     try:
         from spconv.algo import BestConvAlgoByProfile
 
         tuner = _tuner()
         arch = _arch()
     except Exception:       # noqa: BLE001 - no spconv, no card
-        return 0
+        return None
     if list(record.get("arch") or []) != list(arch):
-        return 0
-    use_python_tuner()
+        return None
     by_name = {str(desp): desp for desp in tuner.all_desps}
-    restored = 0
-    with tuner.lock:
-        for entry in record["entries"]:
-            desp = by_name.get(entry.get("algo"))
-            key = entry.get("key")
-            if desp is None or not isinstance(key, list) or len(key) != 9:
-                continue
-            key = tuple(bool(v) if i == 8 else int(v) for i, v in enumerate(key))
-            if tuple(key[5:7]) != tuple(arch) or key in tuner.kc_forward_cache:
-                continue
-            tuner.kc_forward_cache[key] = BestConvAlgoByProfile(desp, arch, splitk=int(entry.get("splitk", 1)))
-            restored += 1
-    return restored
+    choices = {}
+    for entry in record["entries"]:
+        desp = by_name.get(entry.get("algo"))
+        key = entry.get("key")
+        if desp is None or not isinstance(key, list) or len(key) != 9:
+            continue
+        key = tuple(bool(v) if i == 8 else int(v) for i, v in enumerate(key))
+        if tuple(key[5:7]) == tuple(arch):
+            choices[key] = BestConvAlgoByProfile(desp, arch, splitk=int(entry.get("splitk", 1)))
+    return tuner, choices
 
 
-_restored: Optional[int] = None
-
-
-def restore(device: Any = None) -> int:
-    """Once a process: this install's choices for the decoders (and Hi3D's, the same cache) put back into spconv's
-    cache; one line says how many. 0 where nothing applies or no record holds them (spconv then times its kernels
-    at first use, as it always did)."""
-    global _restored
-    if _restored is not None:
-        return _restored
-    _restored = 0
-    if not applies():
+def restore_section(record: Optional[dict]) -> int:
+    """Put a record section's choices into spconv's cache (those not there yet): the number put back. Nothing for
+    no section, one made on another card architecture, or no spconv."""
+    found = _section_choices(record)
+    if found is None:
         return 0
+    tuner, choices = found
+    use_python_tuner()
+    with tuner.lock:
+        new = {key: choice for key, choice in choices.items() if key not in tuner.kc_forward_cache}
+        tuner.kc_forward_cache.update(new)
+    return len(new)
+
+
+def _in_force_of(record: Optional[dict]) -> bool:
+    """Whether a record section holds choices for this card and spconv's cache has one for each of their keys,
+    whichever restore put it there: none of them is timed."""
+    found = _section_choices(record)
+    if found is None:
+        return False
+    tuner, choices = found
+    with tuner.lock:
+        return bool(choices) and all(key in tuner.kc_forward_cache for key in choices)
+
+
+_in_force: Optional[bool] = None
+
+
+def restore(device: Any = None) -> bool:
+    """Once a process: this install's choices for the decoders (and Hi3D's, the same cache) put into spconv's cache
+    where an earlier restore (Hi3D's own) has not put them; one line says how many -> whether the decoders'
+    recorded choices are in force. False where nothing applies, or no record holds them or it cannot be read
+    (spconv then times its kernels at first use, as it always did)."""
+    global _in_force
+    if _in_force is not None:
+        return _in_force
+    _in_force = False
+    if not applies():
+        return False
+    mine, restored = None, 0
     try:
         from .... import calibration
 
         mine = calibration.section(SECTION, device)
-        _restored = restore_section(mine)
+        restored = restore_section(mine)
         if mine and mine.get("ok"):
-            _restored += restore_section(calibration.section(HI3D_SECTION, device))
+            restored += restore_section(calibration.section(HI3D_SECTION, device))
     except Exception as exc:        # noqa: BLE001 - a record that cannot be read: spconv times its kernels
         print(f"[SPCONV] the decoders' kernel choices were not restored ({type(exc).__name__}: {str(exc)[:200]})",
               flush=True)
-        return _restored
-    if _restored:
-        print(f"[SPCONV] {_restored} spconv kernel choices restored from the calibration record", flush=True)
-    return _restored
+    if restored:
+        print(f"[SPCONV] {restored} spconv kernel choices restored from the calibration record", flush=True)
+    _in_force = _in_force_of(mine)
+    return _in_force
 
 
 @torch.no_grad()
