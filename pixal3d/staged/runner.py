@@ -35,6 +35,7 @@ from typing import Any, Callable
 
 import torch
 
+from . import refine
 from .types import GEOMETRIES, PARTS, BatchBroken, Cancelled, Event, FinishSteps, PropFailed, PropRequest
 
 MODES = ("normal", "tight", "uncapped")
@@ -127,6 +128,8 @@ class PropState:
     slow: list = field(default_factory=list)        # parts that needed the memory cap lifted
     seconds: float = 0.0            # GPU-thread seconds of its own prop-parts
     resolution: int = 0             # the resolution used, known after "finish"
+    stages: tuple = ()              # a Direct3D-V3 prop's stages, as d3d_cond planned them (direct3d.plan)
+    retreated: bool = False         # ... and its last stage was given up for the card's memory (direct3d.retreat)
     result: dict | None = None      # what hooks.finish returned
     error: dict | None = None       # {"kind", "detail"}
 
@@ -319,6 +322,8 @@ class StagedRunner:
                 self._fail(prop, "", ("input", f"The geometry {geometry!r} is none of {', '.join(GEOMETRIES)}.", ""))
             elif geometry == "hi3d" and getattr(ctx.engine, "hi3d_scheduler", None) is None:
                 self._fail(prop, "", ("missing_file", "Hi3D's networks are not installed.", ""))
+            elif geometry == "direct3d" and getattr(ctx.engine, "direct3d_stages", None) is None:
+                self._fail(prop, "", ("missing_file", "Direct3D-V3's networks are not installed.", ""))
 
         order = [prop for kind in KINDS for prop in self.props if prop.kind == kind]
         fresh = [prop for prop in order if not prop.resumed and not prop.over]
@@ -330,13 +335,13 @@ class StagedRunner:
 
     def _restore(self, prop: PropState, checkpoint: dict) -> bool:
         """Put a checkpoint's latents where part "finish" reads them. False when it does not hold them all."""
-        hi3d = getattr(prop.req, "geometry", "pixal3d") == "hi3d"
+        refined = refine.makes_mesh(prop.req)
         try:
             tensors = checkpoint["tensors"]
             coords, res = tensors["coords"], tensors["res"]
             shape_slat, tex_slat = tensors["shape_slat"], tensors["tex_slat"]
-            if hi3d:
-                mesh = {"vertices": tensors["hi3d_vertices"], "faces": tensors["hi3d_faces"]}
+            if refined:
+                mesh = {"vertices": tensors["mesh_vertices"], "faces": tensors["mesh_faces"]}
                 stored = {"coords": coords, "res": res, "voxels": tensors["voxels"]}
         except KeyError:
             return False
@@ -346,10 +351,10 @@ class StagedRunner:
         voxels = notes.pop("decode_voxels", None)
         prop.slow = list(notes.get("slow") or [])
         store = self.ctx.store
-        if hi3d:
-            store.put_device(prop.id, "hi3d_mesh", mesh)
-            store.put_small(prop.id, "hi3d_subs", {key[len("hi3d_"):]: value for key, value in tensors.items()
-                                                   if key.startswith("hi3d_s")})
+        if refined:
+            store.put_device(prop.id, refine.MESH, mesh)
+            store.put_small(prop.id, refine.SUBS, {key[len("mesh_"):]: value for key, value in tensors.items()
+                                                   if key.startswith("mesh_s")})
             store.put_small(prop.id, "coords_hr", stored)
         else:
             stored = {"coords": coords, "res": res}

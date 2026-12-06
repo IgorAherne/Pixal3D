@@ -42,7 +42,7 @@ import torch
 
 from ..modules import exact, precision
 from ..modules.sparse import SparseTensor
-from . import hi3d
+from . import direct3d, hi3d, refine
 from .runner import PartContext, PropState
 from .types import PARTS, DecodedMesh, Event, FinishSteps, PropFailed
 
@@ -58,14 +58,14 @@ FINISH_SAFETY_MIB = 500
 # give another cut-out, camera or conditioning without any error. PyTorch counts the failed allocation, so a
 # counter that moved during such a part is treated as an out-of-memory failure of that attempt. Nothing inside
 # such a part may swallow an out-of-memory of its own (see `_steps`), or the count would mean two things.
-CONV_PARTS = frozenset({"cutout", "camera", "features", "cond_lr", "cond_hr", "ss", "hi3d_cond"})
+CONV_PARTS = frozenset({"cutout", "camera", "features", "cond_lr", "cond_hr", "ss", "hi3d_cond", "d3d_cond"})
 # Parts that draw from the CPU random generator; each starts from the state its predecessor stored.
 DRAWING_PARTS = frozenset({"ss", "lr", "hr", "tex"})
 # Parts after which PyTorch's cache is given back at once: the conditioning passes and the up-sampling decoder
 # leave large freed blocks that the next prop's part does not reuse.
-TRIMMED_PARTS = frozenset({"features", "cond_lr", "upsample", "cond_hr", "hi3d_cond", "hi3d_encode",
-                           *hi3d.DECODE_PARTS})
-# The parts of Pixal3D's own geometry; a Hi3D prop runs hi3d.PARTS in their place.
+TRIMMED_PARTS = frozenset({"features", "cond_lr", "upsample", "cond_hr", "hi3d_cond", "mesh_encode",
+                           *hi3d.DECODE_PARTS, *direct3d.PARTS})
+# The parts of Pixal3D's own geometry; a refiner's prop runs hi3d.PARTS or direct3d.PARTS in their place.
 PIXAL3D_GEOMETRY = frozenset({"cond_lr", "lr", "upsample", "hr"})
 
 # The networks a group's `enter` loads, in loading order ({kind} = "sv" | "mv"), and those a part loads itself when
@@ -74,6 +74,7 @@ ENTER = {
     "cutout": (), "camera": ("moge",), "features": ("dino",), "ss": ("ss_flow.{kind}", "ss_dec"),
     "cond_lr": ("naf",), "lr": ("lr_flow.{kind}",), "upsample": ("shape_dec",), "cond_hr": ("naf",),
     "hr": ("hr_flow.{kind}",), "tex": ("tex_flow.{kind}",), "finish": (), **hi3d.ENTER,
+    **direct3d.ENTER, "mesh_encode": ("shape_enc",),
 }
 LAZY = {"cutout": ("rembg",), "finish": ("shape_dec", "tex_dec")}
 LIGHT = frozenset({"naf"})              # megabytes: reading its file ahead gains nothing
@@ -83,9 +84,11 @@ FIRST_NETWORK = LAZY["cutout"][0]       # what a batch loads first: read ahead w
 # Large store items: what a part takes (the runner asks the store for the next prop's ahead of time), what it puts,
 # and what nobody reads once the part is done.
 WANTS = {"ss": ("cond_ss",), "cond_lr": ("dino512",), "lr": ("cond_lr",), "cond_hr": ("dino1024",),
-         "hr": ("cond_hr",), "tex": ("cond_tex",), **hi3d.WANTS}
+         "hr": ("cond_hr",), "tex": ("cond_tex",), **hi3d.WANTS,
+         **direct3d.WANTS}
 PRODUCES = {"features": ("dino512", "dino1024", "cond_ss"), "cond_lr": ("cond_lr",),
-            "cond_hr": ("cond_hr", "cond_tex"), **hi3d.PRODUCES}
+            "cond_hr": ("cond_hr", "cond_tex"), **hi3d.PRODUCES,
+            **direct3d.PRODUCES}
 SPENT = {"ss": ("cond_ss",), "cond_lr": ("dino512",), "lr": ("cond_lr", "rng_ss"),
          "upsample": ("coords_ss", "lr_slat"), "cond_hr": ("dino1024", "prep", "bundle"),
          "hr": ("cond_hr", "rng_lr"), "tex": ("cond_tex", "rng_hr")}
@@ -995,20 +998,21 @@ def textured(prop: PropState) -> bool:
     return getattr(prop.req, "textured", True) is not False
 
 
-# What a Hi3D prop makes for its texture alone (its shape is Hi3D's mesh): the mesh's shape latent and the texture's
-# conditioning. A prop without its texture skips them.
-HI3D_TEXTURE_ALONE = ("hi3d_encode", "cond_hr")
+# What a refiner's prop makes for its texture alone (its shape is the refiner's mesh): the mesh's shape latent and
+# the texture's conditioning. A prop without its texture skips them.
+TEXTURE_ALONE = ("mesh_encode", "cond_hr")
 
 
 def refining(prop: PropState) -> bool:
-    """Whether the prop's shape exists and Hi3D only refines it (PropRequest.refine_passes of a Hi3D prop)."""
-    return geometry(prop) == "hi3d" and hi3d.refining(prop.req) > 0
+    """Whether the prop's shape exists and a refiner only refines it: a Hi3D prop with refine_passes, a Direct3D-V3
+    prop always."""
+    return geometry(prop) == "direct3d" or (geometry(prop) == "hi3d" and hi3d.refining(prop.req) > 0)
 
 
 def applies(part: str, prop: PropState) -> bool:
     if part == "tex":
         return textured(prop)
-    if part in HI3D_TEXTURE_ALONE and geometry(prop) == "hi3d" and not textured(prop):
+    if part in TEXTURE_ALONE and refine.makes_mesh(prop.req) and not textured(prop):
         return False
     if part == "ss":
         return not refining(prop)       # (the shape is given: no sparse structure is sampled)
@@ -1016,6 +1020,10 @@ def applies(part: str, prop: PropState) -> bool:
         return geometry(prop) == "pixal3d"
     if part in hi3d.PARTS:
         return geometry(prop) == "hi3d" and hi3d.applies(part, prop.req)
+    if part in direct3d.PARTS:
+        return geometry(prop) == "direct3d" and direct3d.applies(part, prop)
+    if part == "mesh_encode":
+        return refine.makes_mesh(prop.req)
     return part != "camera" or not prop.req.multi
 
 
@@ -1028,16 +1036,18 @@ def produces(part: str) -> tuple[str, ...]:
 
 
 def discards(part: str, prop: PropState) -> tuple[str, ...]:
-    if part in hi3d.PARTS:
+    if part in hi3d.PARTS or (part == "mesh_encode" and geometry(prop) == "hi3d"):
         return hi3d.spent(part, prop.req)
+    if part in direct3d.PARTS or part == "mesh_encode":
+        return direct3d.spent(part, prop)
     keys = tuple(key for key in SPENT.get(part, ()) if key != "bundle" or prop.bundled)
     if part == "cond_hr":
         keys += tuple(f"image_{index}" for index in range(prop.views))
-    if part == "finish" and geometry(prop) == "hi3d":       # the hook holds the mesh it was handed
+    if part == "finish" and refine.makes_mesh(prop.req):    # the hook holds the mesh it was handed
         if textured(prop):
-            return keys + ("hi3d_mesh", "hi3d_subs")
+            return keys + (refine.MESH, refine.SUBS)
         # (what the parts it skipped would have let go of)
-        return keys + ("hi3d_mesh", *(key for skipped in HI3D_TEXTURE_ALONE for key in discards(skipped, prop)))
+        return keys + (refine.MESH, *(key for skipped in TEXTURE_ALONE for key in discards(skipped, prop)))
     return keys
 
 
@@ -1211,18 +1221,18 @@ def cutout(ctx: PartContext, prop: PropState, mode: str) -> None:
         raise PropFailed("The picture could not be prepared.", "input")
     for index, image in enumerate(prepared.images):
         ctx.store.put_small(prop.id, f"image_{index}", image)
-    if geometry(prop) == "hi3d":
+    if refine.makes_mesh(prop.req):
         front = prepared.cutout if prepared.cutout is not None else prepared.images[0]
         if getattr(front, "mode", "") != "RGBA":
-            raise PropFailed("The picture's cut-out has no transparency for Hi3D to frame it by.", "input")
+            raise PropFailed("The picture's cut-out has no transparency for the refiner to frame it by.", "input")
         ctx.store.put_small(prop.id, "cutout", front)
     if refining(prop):
         if getattr(prepared, "mesh", None) is None:
             raise PropFailed("The 3D model to refine could not be read.", "input")
         vertices, faces = prepared.mesh
         # a large item, as the mesh a pass makes: it may go to the work folder while the prop waits for its turn
-        ctx.store.put_device(prop.id, "hi3d_given", {"vertices": torch.as_tensor(vertices, dtype=torch.float32),
-                                                     "faces": torch.as_tensor(faces, dtype=torch.int32)})
+        ctx.store.put_device(prop.id, refine.GIVEN, {"vertices": torch.as_tensor(vertices, dtype=torch.float32),
+                                                    "faces": torch.as_tensor(faces, dtype=torch.int32)})
         # the texture draws on from the state the sparse structure's sampling would have left: the seed's own here
         drawn = torch.Generator("cpu").manual_seed(int(prop.req.seed))
         ctx.store.put_small(prop.id, "rng_ss", {"state": drawn.get_state()})
@@ -1244,7 +1254,7 @@ def features(ctx: PartContext, prop: PropState, mode: str) -> None:
         # (a shape that is only refined has no sparse structure to condition: the texture's features alone)
         z512 = None if refining(prop) else proj_cond.encode(dino, proj_cond.image_tensor(source, 512, ctx.device))
         z1024 = proj_cond.encode(dino, proj_cond.image_tensor(source, 1024, ctx.device))
-    if geometry(prop) != "hi3d":            # cond_lr's: a Hi3D prop has no cond_lr
+    if not refine.makes_mesh(prop.req):     # cond_lr's: a refiner's prop has no cond_lr
         ctx.store.put_device(prop.id, "dino512", {"z": z512})
     ctx.store.put_device(prop.id, "dino1024", {"z": z1024})
     if z512 is not None:
@@ -1404,7 +1414,7 @@ def cond_hr(ctx: PartContext, prop: PropState, mode: str) -> None:
     grid = int(stored["res"][0]) // 16
     z1024 = ctx.take(prop, "dino1024")["z"]
     image = proj_cond.image_tensor(source, 1024, ctx.device)
-    if geometry(prop) == "hi3d":        # (a textured one: HI3D_TEXTURE_ALONE)
+    if refine.makes_mesh(prop.req):     # (a textured one: TEXTURE_ALONE)
         tex = _torso(proj_cond.cond_tokens(proj_cond.SPECS["tex_1024"], z1024, image, naf, view, coords, grid))
         ctx.store.put_device(prop.id, "cond_tex", tex)
         return
@@ -1466,11 +1476,11 @@ def tex(ctx: PartContext, prop: PropState, mode: str) -> None:
     if request.request_hash:
         tensors = {"coords": stored["coords"], "res": stored["res"], "shape_slat": shape_feats, "tex_slat": tex_feats}
         noted = prop.noted(store.get_small(prop.id, "notes"))
-        if geometry(prop) == "hi3d":
-            mesh = store.get_large(prop.id, "hi3d_mesh")
-            tensors.update({"hi3d_vertices": mesh["vertices"], "hi3d_faces": mesh["faces"],
-                            "voxels": stored["voxels"], **{f"hi3d_{key}": sub for key, sub in
-                                                           store.get_small(prop.id, "hi3d_subs").items()}})
+        if refine.makes_mesh(request):
+            mesh = store.get_large(prop.id, refine.MESH)
+            tensors.update({"mesh_vertices": mesh["vertices"], "mesh_faces": mesh["faces"],
+                            "voxels": stored["voxels"], **{f"mesh_{key}": sub for key, sub in
+                                                           store.get_small(prop.id, refine.SUBS).items()}})
         elif stored.get("voxels") is not None:
             # the voxels upsample foresaw, with the checkpoint's notes (runner._restore puts them back into
             # coords_hr): without them a resumed prop's memory rules count VOXELS_PER_TOKEN a token (decode_voxels),
@@ -1532,8 +1542,8 @@ def decode_voxels(stored: dict) -> int:
 
 
 def finish(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None":
-    if geometry(prop) == "hi3d":
-        return _finish_hi3d(ctx, prop, mode)
+    if refine.makes_mesh(prop.req):
+        return _finish_mesh(ctx, prop, mode)
     decode = _decode()
     store, loader, device = ctx.store, ctx.loader, ctx.device
     stored = store.get_small(prop.id, "coords_hr")
@@ -1598,7 +1608,8 @@ def finish(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None"
 
     # Nothing of the prop stays on the card: the hook's own work needs the room, and uploads what it needs.
     decoded = DecodedMesh(vertices=mesh.vertices.cpu(), faces=mesh.faces.cpu(), coords=tex_coords,
-                          attrs=attrs, resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
+                          attrs=attrs, resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout,
+                          closed=False)
     del mesh, tex_coords, attrs
     loader.trim()
     return _hand_over(ctx, prop, decoded, notes, capped)
@@ -1620,7 +1631,7 @@ def _hand_over_plain(ctx: PartContext, prop: PropState, mesh: Any, resolution: i
     _decode().fill_holes(mesh)
     ctx.emit(Event("step", "finish", prop.id, 3, 3))
     decoded = DecodedMesh(vertices=mesh.vertices.cpu(), faces=mesh.faces.cpu(), coords=None, attrs=None,
-                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
+                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout, closed=False)
     del mesh
     loader.trim()
     return _hand_over(ctx, prop, decoded, notes, capped)
@@ -1645,9 +1656,9 @@ def _hand_over(ctx: PartContext, prop: PropState, decoded: "DecodedMesh", notes:
     return None
 
 
-def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None":
-    """`finish` for a Hi3D prop: its mesh is Hi3D's, so only the texture is decoded, along the guide tables made
-    from the mesh's own voxels (hi3d.guide_subs); the mesh's holes were closed when it was extracted. A prop without
+def _finish_mesh(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps | None":
+    """`finish` for a refiner's prop: its mesh is the refiner's, so only the texture is decoded, along the guide
+    tables made from the mesh's own voxels (refine.guide_subs); the mesh is one closed surface. A prop without
     its texture has its mesh handed over as it is, at the request's resolution (no texture grid was fitted to it)."""
     decode = _decode()
     store, loader, device = ctx.store, ctx.loader, ctx.device
@@ -1659,9 +1670,10 @@ def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
     if not textured(prop):
         for step in (1, 2, 3):
             ctx.emit(Event("step", "finish", prop.id, step, 3))
-        mesh = store.get_large(prop.id, "hi3d_mesh")
+        mesh = store.get_large(prop.id, refine.MESH)
         decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=None, attrs=None,
-                              resolution=int(prop.req.resolution), attr_layout=ctx.args(prop).pbr_attr_layout)
+                              resolution=int(prop.req.resolution), attr_layout=ctx.args(prop).pbr_attr_layout,
+                              closed=True)
         loader.trim()
         return _hand_over(ctx, prop, decoded, notes, capped)
     stored = store.get_small(prop.id, "coords_hr")
@@ -1673,7 +1685,7 @@ def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
     lean = mode != "normal" or (capped and lean_needed(voxels, 1, chunk, room))
     _decoder(ctx, "tex_dec", chunk, lean)
     coords = stored["coords"].to(device)
-    subs = [sub.to(device) for _, sub in sorted(store.get_small(prop.id, "hi3d_subs").items())]
+    subs = [sub.to(device) for _, sub in sorted(store.get_small(prop.id, refine.SUBS).items())]
     tex_feats = store.get_small(prop.id, "tex_slat")["feats"].to(device)
     ctx.emit(Event("step", "finish", prop.id, 1, 3))
     tex_coords, attrs = decode.decode_texture(loader.get("tex_dec"), tex_feats, coords, subs)
@@ -1685,9 +1697,9 @@ def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
     else:
         loader.trim()
     ctx.emit(Event("step", "finish", prop.id, 2, 3))
-    mesh = store.get_large(prop.id, "hi3d_mesh")
+    mesh = store.get_large(prop.id, refine.MESH)
     decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=tex_coords, attrs=attrs,
-                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout)
+                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout, closed=True)
     del tex_coords, attrs
     ctx.emit(Event("step", "finish", prop.id, 3, 3))
     loader.trim()
@@ -1695,4 +1707,5 @@ def _finish_hi3d(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
 
 
 TABLE = {"cutout": cutout, "camera": camera, "features": features, "ss": ss, "cond_lr": cond_lr, "lr": lr,
-         "upsample": upsample, "cond_hr": cond_hr, "hr": hr, "tex": tex, "finish": finish, **hi3d.TABLE}
+         "upsample": upsample, "cond_hr": cond_hr, "hr": hr, "tex": tex, "finish": finish, **hi3d.TABLE,
+         **direct3d.TABLE, "mesh_encode": refine.encode}

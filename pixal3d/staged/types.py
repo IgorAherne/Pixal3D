@@ -22,12 +22,14 @@ if TYPE_CHECKING:
 
 # The parts of a prop in the order a batch goes through them. Every prop of a wave passes one part before any prop
 # starts the next, the multi-view props first.
-# Pixal3D's geometry runs cond_lr, lr, upsample and hr; Hi3D's (staged/hi3d.py) the hi3d_* parts in their place. Every
-# other part serves both, and a prop skips the parts of the other geometry (parts.applies).
+# Pixal3D's geometry runs cond_lr, lr, upsample and hr; Hi3D's (staged/hi3d.py) the hi3d_* parts and Direct3D-V3's
+# (staged/direct3d.py) the d3d_* parts in their place, both then mesh_encode (staged/refine.py). Every other part
+# serves them all, and a prop skips the parts of the other geometries (parts.applies).
 PARTS = ("cutout", "camera", "features", "ss", "cond_lr", "lr", "upsample",
-         "hi3d_cond", "hi3d_p1", "hi3d_d1", "hi3d_p2", "hi3d_d2", "hi3d_p3", "hi3d_d3", "hi3d_encode",
+         "hi3d_cond", "hi3d_p1", "hi3d_d1", "hi3d_p2", "hi3d_d2", "hi3d_p3", "hi3d_d3",
+         "d3d_cond", "d3d_s512", "d3d_s1024", "d3d_s1536", "d3d_r1024", "mesh_encode",
          "cond_hr", "hr", "tex", "finish")
-GEOMETRIES = ("pixal3d", "hi3d")
+GEOMETRIES = ("pixal3d", "hi3d", "direct3d")
 
 # Why a prop failed (PropFailed.kind, and the "kind" of a result's error).
 FAILURE_KINDS = ("input", "mv_missing", "oom", "ram", "disk", "missing_file", "error")
@@ -52,9 +54,13 @@ class PropRequest:
     #                                 - and Hi3D refines it in these passes, each named by the grid it ends at (1024 |
     #                                 1536; the last one is the request's resolution); no sparse structure is sampled
     #                                 (hi3d.refining)
-    refine_from_back: bool = False  # a refining request whose cut-out (Prepared.cutout) shows the shape's back: Hi3D
-    #                                 refines it turned half round, as that picture's front, and it is turned back
-    #                                 before anything else reads it (hi3d.from_back)
+    refine_from_back: bool = False  # a refining request whose cut-out (Prepared.cutout) shows the shape's back: the
+    #                                 refiner refines it turned half round, as that picture's front, and it is turned
+    #                                 back before anything else reads it (refine.hand_over)
+    refine_stages: tuple = ()       # a Direct3D-V3 prop (which always refines the shape hooks.prepare gives): its
+    #                                 stages, each named by its grid (512 | 1024 | 1536, rising: the first refines the
+    #                                 given shape, each later one the mesh of the one before); empty: the highest
+    #                                 stage alone that this card fits (direct3d.plan)
 
 
 @dataclass
@@ -79,6 +85,8 @@ class DecodedMesh:
     attrs: "Tensor | None"          # f32 [N4,6] in 0..1, laid out as attr_layout says
     resolution: int                 # the resolution used (below the request's when a 1536 prop had too many tokens)
     attr_layout: dict               # {"base_color": slice(0, 3), "metallic": ..., "roughness": ..., "alpha": ...}
+    closed: bool                    # one closed surface (a refiner's mesh: refine.CLOSED), which the caller's GLB
+    #                                 step simplifies; False: Pixal3D's decoded surface, double-walled where thin
 
 
 @dataclass
@@ -196,6 +204,8 @@ class EngineOptions:
     #                                                 into shared memory (slow). False: it fails with kind "oom"
     hi3d: Any = None                                # staged.hi3d.Hi3DPaths: where Hi3D's code and networks lie; None:
     #                                                 a Hi3D prop fails with kind "missing_file"
+    direct3d: Any = None                            # staged.direct3d.Direct3DPaths: Direct3D-V3's; None: a Direct3D-V3
+    #                                                 prop fails with kind "missing_file"
     paired_finish: bool = True                      # True: each prop is decoded and handed to its finish steps
     #                                                 right after its texture is sampled (the texture network
     #                                                 leaves the card for the decode and is read again for the

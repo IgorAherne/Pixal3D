@@ -180,6 +180,15 @@ class StagedEngine:
             except Exception as exc:            # noqa: BLE001
                 print(f"[HI3D] Hi3D cannot be used ({type(exc).__name__}: {str(exc)[:200]}): props set to Hi3D "
                       f"will fail until its files are repaired", flush=True)
+        self.direct3d_stages = None         # Direct3D-V3's stage configs, where its networks are given
+        if getattr(options, "direct3d", None) is not None:
+            from . import direct3d
+
+            try:        # nor a broken Direct3D-V3 checkout or download
+                self.direct3d_stages = direct3d.register(self.loader, options.direct3d)
+            except Exception as exc:            # noqa: BLE001
+                print(f"[D3D] Direct3D-V3 cannot be used ({type(exc).__name__}: {str(exc)[:200]}): refinements by "
+                      f"it will fail until its files are repaired", flush=True)
         # The first network a batch loads (background removal, at its first cut-out: 0.9 GB, read from a cold disk
         # in the first batch otherwise) is read into the system's file cache now, by the loader's read-ahead
         # thread; nothing is kept in the process and the card is not touched. The runner does the same after a
