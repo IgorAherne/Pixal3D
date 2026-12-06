@@ -359,37 +359,37 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
     memory (its tight rung) is given up the same way - for the fallback stage alone where it was alone (`retreat`)."""
     store, device, part = ctx.store, ctx.device, STAGE_PARTS[STAGES.index(stage)]
     stages = planned(prop)
-    first, last = stage == stages[0], stage == stages[-1]
+    index = stages.index(stage)
     config = ctx.engine.direct3d_stages[stage]
+    gives_up = mode != "normal" and stage == STAGES[-1]     # (an attempt at the full stage ran out of memory)
     generator = torch.Generator(device)
-    if first:
+    if index == 0:
+        if gives_up:
+            _note_retreat(ctx, prop, stage, None)
+            prop.retreated = True
+            return
         stored = store.get_small(prop.id, "d3d_coords")
         coords, c, f = (stored[key].to(device) for key in ("coords", "center", "factor"))
         center = torch.zeros(3, device=device) + c / torch.ones((), device=device)
         factor = torch.ones((), device=device) * f
         generator.manual_seed(int(prop.req.seed))
     else:
-        before = store.get_large(prop.id, mesh_key(stages[stages.index(stage) - 1]))
-        held = {key: value.to(device) for key, value in before.items()}
-        coords, c, f = tokens(held["vertices"], held["faces"], stage, config)
-        if not stage_fits(ctx, coords.shape[0]) or (mode != "normal" and stage == STAGES[-1]):
-            _hand_over(ctx, prop, stages[stages.index(stage) - 1], held["vertices"], held["faces"], held["center"],
-                       held["factor"])
-            _note_retreat(ctx, prop, stage, stages[stages.index(stage) - 1])
+        before = {key: value.to(device) for key, value in
+                  store.get_large(prop.id, mesh_key(stages[index - 1])).items()}
+        coords, c, f = tokens(before["vertices"], before["faces"], stage, config)
+        if gives_up or not stage_fits(ctx, coords.shape[0]):
+            _hand_over(ctx, prop, stages[index - 1], **before)
+            _note_retreat(ctx, prop, stage, stages[index - 1])
             prop.retreated = True
             return
-        center, factor = held["center"] + c / held["factor"], held["factor"] * f
+        center, factor = before["center"] + c / before["factor"], before["factor"] * f
         generator.set_state(store.get_small(prop.id, "d3d_rng")["state"])
-    if first and mode != "normal" and stage == STAGES[-1] and len(stages) == 1:
-        _note_retreat(ctx, prop, stage, None)           # (an attempt at the full stage ran out of memory)
-        prop.retreated = True
-        return
     vertices, faces = _run(ctx, prop, mode, part, stage, coords, generator)
-    if last:
+    if stage == stages[-1]:
         _hand_over(ctx, prop, stage, vertices, faces, center, factor)
         return
-    store.put_device(prop.id, mesh_key(stage), {"vertices": vertices.cpu(), "faces": faces.cpu(), "center": center.cpu(),
-                                            "factor": factor.cpu()})
+    store.put_device(prop.id, mesh_key(stage), {"vertices": vertices.cpu(), "faces": faces.cpu(),
+                                                "center": center.cpu(), "factor": factor.cpu()})
     store.put_small(prop.id, "d3d_rng", {"state": generator.get_state()})
 
 

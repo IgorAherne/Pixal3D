@@ -1673,7 +1673,7 @@ def _finish_mesh(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
         mesh = store.get_large(prop.id, refine.MESH)
         decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=None, attrs=None,
                               resolution=int(prop.req.resolution), attr_layout=ctx.args(prop).pbr_attr_layout,
-                              closed=True)
+                              closed=geometry(prop) in refine.CLOSED)
         loader.trim()
         return _hand_over(ctx, prop, decoded, notes, capped)
     stored = store.get_small(prop.id, "coords_hr")
@@ -1699,7 +1699,8 @@ def _finish_mesh(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
     ctx.emit(Event("step", "finish", prop.id, 2, 3))
     mesh = store.get_large(prop.id, refine.MESH)
     decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=tex_coords, attrs=attrs,
-                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout, closed=True)
+                          resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout,
+                          closed=geometry(prop) in refine.CLOSED)
     del tex_coords, attrs
     ctx.emit(Event("step", "finish", prop.id, 3, 3))
     loader.trim()
