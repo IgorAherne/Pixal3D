@@ -69,8 +69,10 @@ PRODUCES = {"d3d_cond": ("d3d_cond",)}
 # 5,114; int8 linears alone 4,974 and int8 attention alone 5,854 at 104 k. The surface: 4,429 MiB at 131 k tokens and
 # 18.5 M faces. On a GTX 1080 (the Pascal class) the int8 + SageAttention path reserved 3,794 / 4,986 MiB at 55 k /
 # 104 k tokens (1536 stage) and 6,018 at 131 k (the Tree's 1024 stage, whose windows hold more tokens): its padded
-# heads' copies cost more than sparc3d's; its fp32 GEMMs where the linears are not int8 add their slabs. The RAM is
-# the forward's page-locked skips (host_bytes), which the store lends where the PC can spare them (pinned_room).
+# heads' copies cost more than sparc3d's; its fp32 GEMMs where the linears are not int8 add their slabs. On an RTX
+# 2060 SUPER (the Turing class, its real 8 GB) the int8 path reserved 3,540 / 4,562 / 5,340 and SDPA in fp16 4,596 /
+# 5,668 / 6,344: the RTX 3060's rule holds there. A class's own figures are its CardClass attributes. The RAM is the
+# forward's page-locked skips (host_bytes), which the store lends where the PC can spare them (pinned_room).
 SAMPLE_BASE_MIB = 769                       # without the weights
 SAMPLE_KIB_PER_TOKEN = 25.5
 INT8_ATTENTION_KIB_PER_TOKEN = 2.0          # ... more where the attention is int8
@@ -296,7 +298,19 @@ class OldCardGemms(hi3d.OldCardGemms):
 
 # ---- the card classes: each decides its kernels (`kernels`) and installs its attention (`install`) -----------------
 
-class Ampere:
+class CardClass:
+    """What every card class gives: `kernels(device)`, `install(model, device, use)`, `encoder(model)` (DINOv3 as the
+    checkpoint runs it, unless the class says otherwise), and its own figures in the memory rule (`sample_mib`)."""
+
+    ATTENTION_KIB_PER_TOKEN = INT8_ATTENTION_KIB_PER_TOKEN      # the int8 attention's copies, where it runs
+    FP32_SLABS_MIB = 0                                          # the GEMMs' fp32 slabs, where the linears are not int8
+
+    @staticmethod
+    def encoder(model: Any) -> None:
+        """DINOv3 as the checkpoint runs it."""
+
+
+class Ampere(CardClass):
     """An RTX 30xx or later: sparc3d's int8 Q.K^T kernel (sm_80 on) and the linears on int8mm's Triton GEMM; the exact
     path the checkpoint's flash-attn and fp16 linears."""
 
@@ -320,12 +334,8 @@ class Ampere:
         if use.attention:
             int8_attention(device)
 
-    @staticmethod
-    def encoder(model: Any) -> None:
-        """DINOv3 as the checkpoint runs it."""
 
-
-class Turing:
+class Turing(CardClass):
     """An RTX 20xx: no flash-attn kernels below sm_80 and no int8 Q.K^T of sparc3d's. The linears on int8mm's GEMM for
     the card (pixal3d_kernels' tensor-core kernel: OldCardGemms), the attention SageAttention's Turing kernel with the
     heads padded as Hi3D's (`old_card_attention`) where PIXAL3D_SAGE is on and the install's calibration ran the
@@ -344,12 +354,8 @@ class Turing:
         else:
             set_attention(sdpa, "PyTorch's SDPA in fp16")
 
-    @staticmethod
-    def encoder(model: Any) -> None:
-        """DINOv3 as the checkpoint runs it."""
 
-
-class OtherCard:
+class OtherCard(CardClass):
     """A card class without kernels of its own here: fp16 linears and PyTorch's SDPA, which every card runs."""
 
     @staticmethod
@@ -360,12 +366,8 @@ class OtherCard:
     def install(model: Any, device: torch.device, use: Kernels) -> None:
         set_attention(sdpa, "PyTorch's SDPA in fp16")
 
-    @staticmethod
-    def encoder(model: Any) -> None:
-        """DINOv3 as the checkpoint runs it."""
 
-
-class Pascal:
+class Pascal(CardClass):
     """A GTX 10xx (sm_61): no flash-attn kernels, fp16 arithmetic at a sixty-fourth of the fp32 rate where a kernel
     computes in fp16 (PyTorch's fp16 SDPA takes ~20 times as long as its fp32 one), and cuBLAS's fp16 GEMMs are not to
     be trusted here (`Fp32Linear`). The token-sized linears on int8mm's GEMM for the card (pixal3d_kernels' dp4a
@@ -374,6 +376,9 @@ class Pascal:
     the install's calibration ran it here, PyTorch's SDPA in fp32 otherwise (`fp32_attention`). The exact path
     (PIXAL3D_INT8=off PIXAL3D_SAGE=off): every GEMM and the attention in fp32. The activations stay fp16. DINOv3 the
     same way (`encoder`)."""
+
+    ATTENTION_KIB_PER_TOKEN = INT8_ATTENTION_KIB_PER_TOKEN + PASCAL_SAGE_KIB_PER_TOKEN
+    FP32_SLABS_MIB = FP32_GEMMS_MIB
 
     @staticmethod
     def kernels(device: torch.device) -> Kernels:
@@ -621,11 +626,10 @@ def weights_mib(use: Kernels) -> float:
 def sample_mib(tokens: int, use: Kernels) -> float:
     """What a stage's sampling of `tokens` tokens on the kernels `use` reserves on the card at its peak, its weights
     included."""
-    pascal = use.card == "pascal"
-    per_token = (SAMPLE_KIB_PER_TOKEN + (INT8_ATTENTION_KIB_PER_TOKEN if use.attention else 0)
-                 + (PASCAL_SAGE_KIB_PER_TOKEN if pascal and use.attention else 0))
-    fp32_gemms = FP32_GEMMS_MIB if pascal and not use.linears else 0
-    return weights_mib(use) + SAMPLE_BASE_MIB + fp32_gemms + tokens * per_token / 1024
+    card = CARDS.get(use.card, OtherCard)
+    per_token = SAMPLE_KIB_PER_TOKEN + (card.ATTENTION_KIB_PER_TOKEN if use.attention else 0)
+    slabs = 0 if use.linears else card.FP32_SLABS_MIB
+    return weights_mib(use) + SAMPLE_BASE_MIB + slabs + tokens * per_token / 1024
 
 
 def mesh_mib(tokens: int) -> float:
