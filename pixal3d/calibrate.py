@@ -477,10 +477,17 @@ def _hi3d_code() -> Optional[Path]:
 
 def _spconv(device: Any, quiet: Quiet, decoders: Optional[dict] = None) -> dict:
     """The spconv step: spconv's kernel choice for every sparse convolution Hi3D runs, measured on random points
-    (sparc3d.ops.spconv_tuning.calibrate); skipped where Hi3D's code is not on this PC."""
+    (sparc3d.ops.spconv_tuning.calibrate); skipped where Hi3D's code is not on this PC. Nothing to choose on a card
+    whose convolutions are products on torch.mm (conv_spconv.runs_products: Hi3D's run spconv's Native algorithm
+    there, and spconv's GEMM kernels, which the tuning times, cannot be compiled for it)."""
     code = _hi3d_code()
     if code is None:
         return {"ok": True, "skipped": "Hi3D's code is not on this PC", "entries": []}
+    from pixal3d.modules.sparse.conv import conv_spconv
+
+    if conv_spconv.runs_products():
+        return {"ok": True, "entries": [], "summary": "Hi3D's convolutions run as products on torch.mm on this card: "
+                                                       "no spconv kernel to choose"}
     if str(code) not in sys.path:
         sys.path.insert(0, str(code))
     from sparc3d.ops import spconv_tuning
