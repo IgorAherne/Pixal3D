@@ -72,13 +72,21 @@ PRODUCES = {"d3d_cond": ("d3d_cond",)}
 # 104 k tokens (1536 stage) and 6,018 at 131 k (the Tree's 1024 stage, whose windows hold more tokens): its padded
 # heads' copies cost more than sparc3d's; its fp32 GEMMs where the linears are not int8 add their slabs. On an RTX
 # 2060 SUPER (the Turing class, its real 8 GB) the int8 path reserved 3,540 / 4,562 / 5,340 and SDPA in fp16 4,596 /
-# 5,668 / 6,344: the RTX 3060's rule holds there. A class's own figures are its CardClass attributes. The RAM is the
-# forward's page-locked skips (host_bytes), which the store lends where the PC can spare them (pinned_room).
+# 5,668 / 6,344: the RTX 3060's rule holds there. Its padded SageAttention copies each window whole (q, k, v padded to
+# 128 channels, v scaled, the output, the kernel's int8 copies): the four props' int8 peaks fit 2,036 MiB + 16.7 KiB a
+# token + 19.9 KiB a token of the largest window to 3 MiB (Boy, mech, Ork, Knight, whose middle shifted window holds
+# 69 % of its tokens): TURING_WINDOW_KIB_PER_TOKEN keeps the rule above that even for a prop whose tokens all sit in
+# one window. sparc3d's int8 kernel (sm_80 on) copies q and k as int8 alone, counted per token. A class's
+# own figures are its CardClass attributes. The surface does not gate a stage (_surface never loses a finished
+# sampling); mesh_mib only says whether it is made beside the network. The RAM is the forward's page-locked skips
+# (host_bytes), which the store lends where the PC can spare them (pinned_room).
 SAMPLE_BASE_MIB = 769                       # without the weights
 SAMPLE_KIB_PER_TOKEN = 25.5
 INT8_ATTENTION_KIB_PER_TOKEN = 2.0          # ... more where the attention is int8
 MESH_BASE_MIB = 400                         # without the weights
-MESH_KIB_PER_TOKEN = 32.0
+MESH_KIB_PER_TOKEN = 38.0                   # (the faces a token vary by half between props: Boy 115, Knight 173;
+#                                             the Knight's surface reserved 37.6 KiB a token on an RTX 2060 SUPER)
+TURING_WINDOW_KIB_PER_TOKEN = 9.0           # an RTX 20xx's SageAttention, per token of the largest window (below)
 STAGE_WEIGHTS_MIB = 2_381                   # a stage's network in fp16
 STAGE_LOAD_RAM_MIB = 900                    # what loading a stage's network leaves in the process's RAM (the pieces
 #                                             read through the CPU stay in its heap: 814 MiB measured on an RTX 2060
@@ -307,6 +315,7 @@ class CardClass:
     checkpoint runs it, unless the class says otherwise), and its own figures in the memory rule (`sample_mib`)."""
 
     ATTENTION_KIB_PER_TOKEN = INT8_ATTENTION_KIB_PER_TOKEN      # the int8 attention's copies, where it runs
+    WINDOW_KIB_PER_TOKEN = 0.0                                  # ... per token of the largest window, where it copies
     FP32_SLABS_MIB = 0                                          # the GEMMs' fp32 slabs, where the linears are not int8
 
     @staticmethod
@@ -344,6 +353,8 @@ class Turing(CardClass):
     the card (pixal3d_kernels' tensor-core kernel: OldCardGemms), the attention SageAttention's Turing kernel with the
     heads padded as Hi3D's (`old_card_attention`) where PIXAL3D_SAGE is on and the install's calibration ran the
     kernel on this card; the exact path fp16 linears and PyTorch's SDPA in fp16."""
+
+    WINDOW_KIB_PER_TOKEN = TURING_WINDOW_KIB_PER_TOKEN
 
     @staticmethod
     def kernels(device: torch.device) -> Kernels:
@@ -627,13 +638,15 @@ def weights_mib(use: Kernels) -> float:
     return STAGE_WEIGHTS_MIB - (INT8_WEIGHTS_SAVED_MIB if use.linears else 0)
 
 
-def sample_mib(tokens: int, use: Kernels) -> float:
+def sample_mib(tokens: int, use: Kernels, largest: int = 0) -> float:
     """What a stage's sampling of `tokens` tokens on the kernels `use` reserves on the card at its peak, its weights
-    included."""
+    included; `largest`: the tokens of its largest attention window (`largest_window`), which a class whose int8
+    attention copies a window whole counts too."""
     card = CARDS.get(use.card, OtherCard)
     per_token = SAMPLE_KIB_PER_TOKEN + (card.ATTENTION_KIB_PER_TOKEN if use.attention else 0)
+    window = largest * card.WINDOW_KIB_PER_TOKEN / 1024 if use.attention else 0
     slabs = 0 if use.linears else card.FP32_SLABS_MIB
-    return weights_mib(use) + SAMPLE_BASE_MIB + slabs + tokens * per_token / 1024
+    return weights_mib(use) + SAMPLE_BASE_MIB + slabs + tokens * per_token / 1024 + window
 
 
 def mesh_mib(tokens: int) -> float:
@@ -642,10 +655,10 @@ def mesh_mib(tokens: int) -> float:
     return MESH_BASE_MIB + tokens * MESH_KIB_PER_TOKEN / 1024
 
 
-def stage_mib(tokens: int, use: Kernels) -> float:
-    """What a stage's part of `tokens` tokens reserves on the card at its peak: its sampling, or its surface where
-    that is larger (made after the network is let go where it does not fit beside it)."""
-    return max(sample_mib(tokens, use), mesh_mib(tokens))
+def stage_mib(tokens: int, use: Kernels, largest: int = 0) -> float:
+    """What a stage's part of `tokens` tokens (`largest` in its largest window) needs on the card to be made: its
+    sampling's peak. Its surface is made whatever room is left (`_surface`)."""
+    return sample_mib(tokens, use, largest)
 
 
 def card_mib(ctx: Any) -> float | None:
@@ -681,12 +694,13 @@ class Lack:
         return f"{need:.1f} GB of {self.what} and {free:.1f} GB was free"
 
 
-def shortfall(ctx: Any, tokens: int, config: dict, stage: int | None = None) -> Lack | None:
-    """What a stage of `tokens` tokens is foreseen to lack, or None where it fits: room on the card (card_mib); in
+def shortfall(ctx: Any, coords: torch.Tensor, config: dict, stage: int | None = None) -> Lack | None:
+    """What a stage of the tokens `coords` is foreseen to lack, or None where it fits: room on the card (card_mib); in
     RAM, its forward's page-locked bytes within what the store can lend - less, where the stage's network is still to
     load (`stage` named and not loaded: the plan), what its load leaves in the process (STAGE_LOAD_RAM_MIB), so that
     the plan and the stage's own judgement at its start see the same room."""
-    cap, needed = card_mib(ctx), stage_mib(tokens, kernels(ctx.device))
+    tokens = coords.shape[0]
+    cap, needed = card_mib(ctx), stage_mib(tokens, kernels(ctx.device), largest_window(coords, config))
     if cap is not None and needed > cap:
         return Lack("card", needed, cap)
     room = ctx.store.pinned_room()
@@ -698,8 +712,17 @@ def shortfall(ctx: Any, tokens: int, config: dict, stage: int | None = None) -> 
     return None
 
 
-def stage_fits(ctx: Any, tokens: int, config: dict) -> bool:
-    return shortfall(ctx, tokens, config) is None
+def stage_fits(ctx: Any, coords: torch.Tensor, config: dict) -> bool:
+    return shortfall(ctx, coords, config) is None
+
+
+def largest_window(coords: torch.Tensor, config: dict) -> int:
+    """The tokens of the stage's most crowded attention window, regular or shifted (the forward's own partitions)."""
+    from direct3d.models.sparse_atten import calc_window_partition
+
+    denoiser = config["denoiser"]
+    return max(max(calc_window_partition(coords.int(), denoiser["window_size"], shift)[2])
+               for shift in (0, denoiser["shift_window"]))
 
 
 # =====================================================================================================================
@@ -746,13 +769,15 @@ def sample(denoiser: Any, coords: torch.Tensor, context: torch.Tensor, generator
                          **config["sampling"])
 
 
-def extract(sdf: torch.Tensor, coords: torch.Tensor, stage: int, config: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def extract(sdf: torch.Tensor, coords: torch.Tensor, stage: int, config: dict, tables: str | None = None
+            ) -> tuple[torch.Tensor, torch.Tensor]:
     """The surface of the signed distances by sparse marching cubes, its holes closed: (vertices [V, 3] in the
-    stage's grid frame [-0.5, 0.5], faces [F, 3]), on the card."""
+    stage's grid frame [-0.5, 0.5], faces [F, 3]), on the card; `tables` ("cpu"): its integer tables, which go with
+    the face count, in RAM - the same surface."""
     from direct3d.utils.sparse_mc import sparse_mc_infer
 
     return sparse_mc_infer(sdf.float(), coords[:, 1:], stage, config["denoiser"]["patch_size"],
-                           mc_threshold=config["mc_threshold"])
+                           mc_threshold=config["mc_threshold"], tables=tables)
 
 
 def given_frame(vertices: torch.Tensor, center: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
@@ -787,9 +812,13 @@ def too_large(stage: int, count: int, lack: Lack) -> str:
             f"needed {lack.words()}. Hi3D can refine it.")
 
 
-def gave_way_words(stage: int, lack: Lack | None) -> str:
+def gave_way_words(stage: int, lack: Lack | None, surface: bool = False) -> str:
     """Why a stage was given up, for the artist (the launcher's warning shows them): what it needed and what was
-    free, or that it ran out of video memory as it ran."""
+    free, or that it ran out of video memory as it ran - in its surface (`surface`: sampled, and no try of
+    `_surface` could make it) or in its sampling."""
+    if surface:
+        return (f"Direct3D-V3's {stage} level was sampled, but its surface did not fit the video memory or the RAM "
+                f"left: close other programs and refine again.")
     if lack is None:
         return f"Direct3D-V3's {stage} level ran out of video memory: close other programs and refine again."
     return f"Direct3D-V3's {stage} level needed {lack.words()}: close other programs and refine again."
@@ -812,7 +841,7 @@ def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
         return (named, *tokens(vertices, faces, named[0], configs[named[0]]))
     for stage in (STAGES[-1], FALLBACK):
         found = tokens(vertices, faces, stage, configs[stage])
-        lacks = shortfall(ctx, found[0].shape[0], configs[stage], stage)
+        lacks = shortfall(ctx, found[0], configs[stage], stage)
         if lacks is None:
             return ((stage,), *found)
         count = found[0].shape[0]
@@ -858,11 +887,38 @@ def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Te
         del host
     del context, denoiser
     ctx.check()
-    if not beside(ctx, coords.shape[0]):
-        ctx.loader.drop(NETWORKS[stage])
-    torch.cuda.empty_cache()            # the sampler's cached blocks: marching cubes' tables are of other sizes
-    with torch.inference_mode():
-        return extract(sdf, coords, stage, config)
+    return _surface(ctx, prop, sdf, coords, stage, config)
+
+
+SURFACE_TRIES = ("beside", "alone", "tables in RAM")
+
+
+def _surface(ctx: Any, prop: Any, sdf: torch.Tensor, coords: torch.Tensor, stage: int, config: dict
+             ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The surface of a finished sampling, never lost to the card's memory: made beside the stage's network where
+    `beside` foresees the room (the next prop of the stage keeps it), else after it is let go; where the card runs out
+    of memory, made again with the network and PyTorch's cached blocks let go, and then with its integer tables in
+    RAM (`extract`'s tables). The same surface every way. Only a surface the RAM cannot hold either gives the stage
+    up (the out-of-memory goes to the part's ladder)."""
+    alone = not beside(ctx, coords.shape[0])
+    for attempt in SURFACE_TRIES[1 if alone else 0:]:
+        if attempt != "beside" and NETWORKS[stage] in ctx.loader.loaded():
+            ctx.loader.drop(NETWORKS[stage])
+        torch.cuda.empty_cache()        # the sampler's cached blocks: marching cubes' tables are of other sizes
+        ran_out = None
+        try:
+            with torch.inference_mode():
+                return extract(sdf, coords, stage, config, "cpu" if attempt == SURFACE_TRIES[-1] else None)
+        except torch.OutOfMemoryError as error:
+            if attempt == SURFACE_TRIES[-1]:
+                notes = ctx.store.get_small(prop.id, "notes")
+                noted = {**(notes.get("direct3d") or {}), "surface_lost": stage}
+                ctx.store.put_small(prop.id, "notes", {**notes, "direct3d": noted})
+                raise
+            ran_out = str(error).splitlines()[0][:160]
+        print(f"[D3D] {prop.id}: the {stage} level's surface ran out of video memory {attempt} ({ran_out}); made "
+              f"again {SURFACE_TRIES[SURFACE_TRIES.index(attempt) + 1]}", flush=True)
+    raise AssertionError("the last try returns or raises")
 
 
 def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: torch.Tensor,
@@ -881,7 +937,7 @@ def _note_retreat(ctx: Any, prop: Any, stage: int, kept: int | None, lack: Lack 
     store = ctx.store
     notes = store.get_small(prop.id, "notes")
     noted = dict(notes.get("direct3d") or {})
-    to, why = kept or FALLBACK, gave_way_words(stage, lack)
+    to, why = kept or FALLBACK, gave_way_words(stage, lack, noted.pop("surface_lost", None) == stage)
     retreat = {"from": stage, "to": to, "by": lack.by if lack else "card", "why": why}
     if lack is not None:
         retreat.update(needed_mib=round(lack.needed_mib), free_mib=round(lack.free_mib))
@@ -904,7 +960,7 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
     if index == 0:
         stored = store.get_small(prop.id, "d3d_coords")
         coords, center, factor = (stored[key].to(device) for key in ("coords", "center", "factor"))
-        lack = shortfall(ctx, coords.shape[0], config) if stage == STAGES[-1] else None
+        lack = shortfall(ctx, coords, config) if stage == STAGES[-1] else None
         if gives_up or lack is not None:
             _note_retreat(ctx, prop, stage, None, lack)
             prop.retreated = True
@@ -914,7 +970,7 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
         before = {key: value.to(device) for key, value in
                   store.get_large(prop.id, mesh_key(stages[index - 1])).items()}
         coords, c, f = tokens(before["vertices"], before["faces"], stage, config)
-        lack = shortfall(ctx, coords.shape[0], config)
+        lack = shortfall(ctx, coords, config)
         if gives_up or lack is not None:
             _hand_over(ctx, prop, stages[index - 1], **before)
             _note_retreat(ctx, prop, stage, stages[index - 1], lack)
@@ -938,7 +994,7 @@ def retreat(ctx: Any, prop: Any, mode: str) -> None:
     vertices, faces = _given(ctx, prop)
     coords, center, factor = tokens(vertices, faces, FALLBACK, config)
     del vertices, faces
-    lacks = shortfall(ctx, coords.shape[0], config)
+    lacks = shortfall(ctx, coords, config)
     if lacks is not None:
         raise _parts().PropFailed(too_large(FALLBACK, coords.shape[0], lacks), "oom")
     generator = torch.Generator(ctx.device).manual_seed(int(prop.req.seed))
