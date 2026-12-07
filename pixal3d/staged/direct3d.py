@@ -171,10 +171,11 @@ def register(loader: Any, paths: Direct3DPaths) -> dict[int, dict]:
 
 def stage_network(config: dict, file: Path, device: str) -> Any:
     """A stage's flow on the card in fp16, read tensor by tensor from its file (w8g32 rebuilt to fp16, or fp16 or
-    fp32 cast), its forward the lean one."""
+    fp32 cast), its forward the lean one (with the layers lean.prepare reshapes for it)."""
+    from direct3d.models import lean
     from direct3d.models.checkpoint import load_denoiser
 
-    model = load_denoiser(file, config["denoiser"], DTYPE, device=device)
+    model = lean.prepare(load_denoiser(file, config["denoiser"], DTYPE, device=device))
     model.lean_rows = LEAN_ROWS
     return on_card(model)
 
