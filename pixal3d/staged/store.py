@@ -60,6 +60,7 @@ ALIGN = 64                          # every tensor of a staged item starts on a 
 UPLOAD_HEADROOM = 256 * MIB         # what an upload issued ahead of its prop's turn leaves free on the card
 DISK_FLOOR = GIB                    # a spill must leave this much free on the drive
 RAM_FLOOR = 3 * GIB // 2            # with less RAM available, an item that cannot be spilled fails its prop
+PROCESS_RAM_SHARE = 0.5             # of the PC's RAM, what page-locked loans may take this process up to
 DISK_MESSAGE = "Not enough free disk space in the project folder for Pixal3D's temporary files."
 CHECKPOINT = "final"                # <prop>/final.safetensors + final.json
 WAIT = 0.005                        # seconds a waiting take() / flush() sleeps between two rounds of pumping
@@ -295,6 +296,7 @@ class PropStore:
         self._disk_bytes = 0
         self._device_bytes = 0
         self._pinned_bytes = 0
+        self._lent_bytes = 0
         self._spills = 0
         self._spilled_bytes = 0
         self._uploads_ahead = 0
@@ -402,12 +404,12 @@ class PropStore:
         self._pinned_bytes = 0
 
     def stats(self) -> dict:
-        """Bytes in the RAM cache, page-locked, on disk and uploaded ahead; counts of spills, uploads and warnings.
+        """Bytes in the RAM cache, page-locked (the slots; lent to a part), on disk and uploaded ahead; counts of spills, uploads and warnings.
         `disk_bytes` is advisory: a spill whose item was discarded while it was being written is not counted,
         although its file is there until the helper thread has deleted it."""
         return {"ram_bytes": self._ram_bytes, "ram_limit": self._ram_limit, "peak_ram_bytes": self._peak_ram_bytes,
                 "spilling_bytes": self._spilling_bytes, "small_bytes": self._small_bytes,
-                "pinned_bytes": self._pinned_bytes,
+                "pinned_bytes": self._pinned_bytes, "lent_bytes": self._lent_bytes,
                 "slot_bytes": self._slot_bytes * len(self._slots) if self._slots else 0,
                 "disk_bytes": self._disk_bytes, "device_bytes": self._device_bytes,
                 "spills": self._spills, "spilled_bytes": self._spilled_bytes,
@@ -569,6 +571,41 @@ class PropStore:
         self._cancel_where(lambda job: job.kind == "checkpoint" and job.prop_id == prop_id)
         self._submit("checkpoint", prop_id=prop_id, prop=prop, path=prop.folder / f"{CHECKPOINT}.safetensors",
                      lent=resting, args=(str(request_hash), notes_text))
+
+    # =================================================================================================================
+    # Page-locked RAM lent to a part
+    # =================================================================================================================
+
+    def pinned_room(self) -> int:
+        """Bytes of page-locked RAM a part may borrow now: what the PC has available beyond RAM_FLOOR, and no more
+        than keeps this process within PROCESS_RAM_SHARE of the PC's RAM (on a 16 GB PC 8 GB, beside the hub, the
+        browser and Windows). What is lent already is in the process's count."""
+        process = psutil.Process().memory_info().rss
+        return max(0, min(ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process))
+
+    def lend_pinned(self, nbytes: int) -> torch.Tensor:
+        """A page-locked uint8 buffer of `nbytes` for a part's own use while it runs (give_back returns it), in
+        stats()["lent_bytes"]. torch.OutOfMemoryError where pinned_room() is smaller or Windows will not lock that
+        much: the part's ladder takes it as its memory running out."""
+        room = self.pinned_room()
+        if nbytes > room:
+            raise torch.OutOfMemoryError(f"out of memory: {nbytes / MIB:,.0f} MiB of page-locked RAM asked for, the "
+                                         f"PC can spare {room / MIB:,.0f} MiB now")
+        try:
+            buffer = torch.empty(nbytes, dtype=torch.uint8, pin_memory=self._cuda)
+        except RuntimeError as error:
+            raise torch.OutOfMemoryError(f"out of memory: Windows did not lock {nbytes / MIB:,.0f} MiB of RAM "
+                                         f"({error})") from None
+        self._lent_bytes += nbytes
+        return buffer
+
+    def give_back(self, nbytes: int) -> None:
+        """The buffer of `nbytes` lend_pinned lent, which the caller holds no reference to any more: its pages go
+        back to Windows at once (PyTorch would keep them for later), once the copies queued from it have run."""
+        self._lent_bytes -= nbytes
+        if self._cuda:
+            torch.cuda.current_stream(self._card).synchronize()
+            torch._C._host_emptyCache()
 
     # =================================================================================================================
     # GPU thread: items

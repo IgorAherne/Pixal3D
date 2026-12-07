@@ -19,9 +19,10 @@ the cross-attention learnt which side faces the viewer - the front towards +Z, Y
 the shape's back is read with the shape turned half round (`from_back`), as for Hi3D.
 
 The networks run in fp16 as the checkpoint's own pipeline runs them (its w8g32 weights rebuilt to fp16 on the card),
-the blocks a row block at a time with their skips in page-locked RAM (the same bits, a smaller peak: LEAN_ROWS). The
-attention kernels are direct3d/models/attention_kernels.py's, the linears plain nn.Linear: `on_card` is where a card
-without flash-attn's kernels or fp16 tensor cores gets other ones.
+through the checkpoint's lean forward (direct3d/models/lean.py: the bits of LEAN_ROWS-token row blocks, the token table
+updated in place, the skips in page-locked RAM the store lends for the sampling). The attention kernels are
+direct3d/models/attention_kernels.py's, the linears plain nn.Linear: `on_card` is where a card without flash-attn's
+kernels or fp16 tensor cores gets other ones.
 """
 
 from __future__ import annotations
@@ -50,19 +51,24 @@ DTYPE = torch.float16
 LEAN_ROWS = 16_384                          # rows a time through the blocks' attention and MLPs (the same bits)
 TIGHT_LEAN_ROWS = 4_096                     # ... on the ladder's tight rung of a stage that has no retreat
 NO_TOKEN_LIMIT = 1 << 40                    # the stages never shrink a mesh to fewer tokens: the rule picks a stage
+MIB = 1 << 20
 
 ENTER = {"d3d_cond": (ENCODER,), **{part: (NETWORKS[stage],) for part, stage in zip(STAGE_PARTS, STAGES)},
          RETREAT_PART: (NETWORKS[FALLBACK],)}
 WANTS = {part: ("d3d_cond",) for part in (*STAGE_PARTS, RETREAT_PART)}
 PRODUCES = {"d3d_cond": ("d3d_cond",)}
 
-# A stage part on the card (the lean forward, its skips in page-locked RAM, then marching cubes): what it needs at
-# its peak beside nothing else, the weights included (2,381 MiB a stage), as one rule of the tokens. Measured in the
-# engine on an RTX 3060 under a 7,168 MiB cap: allocated 4,739 MiB at 44.6 k tokens, 5,063-5,101 at 55-57 k (the
-# 1024 and 1536 stages alike), and 103.5 k ran out of memory at 6,659 allocated; the rule lies 8-9 % above them,
-# the allocator's fragmentation under the cap.
-STAGE_BASE_MIB = 3_500
-STAGE_KIB_PER_TOKEN = 37.0
+# A stage part on the card, beside nothing else, as rules of the tokens (what PyTorch reserves at the peak of each
+# phase). The sampling: the weights (STAGE_WEIGHTS_MIB), the contexts, the lean forward's row-block temporaries and
+# its tables. Marching cubes and the hole filling: the sdf and tables that go by the faces (~115-140 a token), beside
+# the weights where they fit there, else after the network is let go (`beside`). Measured in the engine on an RTX 3060
+# under a 7,168 MiB cap, reserved: sampling 4,416 / 5,654 / 6,330 MiB at 55 k / 104 k / 131 k tokens (allocated
+# 17 KiB a token, the rest the allocator's blocks); the surface 4,429 MiB at 131 k tokens and 18.5 M faces. The RAM is
+# the forward's page-locked skips (host_bytes), which the store lends where the PC can spare them (pinned_room).
+SAMPLE_BASE_MIB = 3_150
+SAMPLE_KIB_PER_TOKEN = 25.5
+MESH_BASE_MIB = 400                         # without the weights
+MESH_KIB_PER_TOKEN = 32.0
 STAGE_WEIGHTS_MIB = 2_381                   # where the loader cannot tell (refine.hand_over's room)
 
 
@@ -169,7 +175,7 @@ def stage_network(config: dict, file: Path, device: str) -> Any:
     from direct3d.models.checkpoint import load_denoiser
 
     model = load_denoiser(file, config["denoiser"], DTYPE, device=device)
-    model.host_skips, model.lean_rows = True, LEAN_ROWS
+    model.lean_rows = LEAN_ROWS
     return on_card(model)
 
 
@@ -191,18 +197,53 @@ def on_card(model: Any) -> Any:
 # The memory rule
 # =====================================================================================================================
 
-def stage_mib(tokens: int) -> float:
+def sample_mib(tokens: int) -> float:
     """What a stage's sampling of `tokens` tokens reserves on the card at its peak, its weights included."""
-    return STAGE_BASE_MIB + tokens * STAGE_KIB_PER_TOKEN / 1024
+    return SAMPLE_BASE_MIB + tokens * SAMPLE_KIB_PER_TOKEN / 1024
 
 
-def stage_fits(ctx: Any, tokens: int) -> bool:
-    """Whether a stage of `tokens` tokens is foreseen to fit under the cap in force (the stage parts' own: the same
-    native reserve as d3d_cond's); without a cap, under what the card has free for this process."""
+def mesh_mib(tokens: int) -> float:
+    """What the surface of `tokens` tokens' sdf reserves at its peak (marching cubes, the hole filling), weights not
+    included."""
+    return MESH_BASE_MIB + tokens * MESH_KIB_PER_TOKEN / 1024
+
+
+def stage_mib(tokens: int) -> float:
+    """What a stage's part of `tokens` tokens reserves on the card at its peak: its sampling, or its surface where
+    that is larger (made after the network is let go where it does not fit beside it)."""
+    return max(sample_mib(tokens), mesh_mib(tokens))
+
+
+def card_mib(ctx: Any) -> float | None:
+    """The room the stage parts have on the card: the cap in force (theirs: the same native reserve as d3d_cond's),
+    without a cap what the card has free for this process; None off the card."""
     cap = ctx.loader.stats().get("cap_mib")
     if not cap:
         cap = ctx.loader.headroom_mib() if hasattr(ctx.loader, "headroom_mib") else None
-    return cap is None or stage_mib(tokens) <= cap
+    return cap
+
+
+def beside(ctx: Any, tokens: int) -> bool:
+    """Whether the surface of `tokens` tokens is foreseen to fit beside the stage's network (kept for the next prop),
+    or the network is let go first (loaded again by the next prop of the stage)."""
+    cap = card_mib(ctx)
+    return cap is None or mesh_mib(tokens) + STAGE_WEIGHTS_MIB <= cap
+
+
+def shortfall(ctx: Any, tokens: int, config: dict) -> str | None:
+    """What a stage of `tokens` tokens is foreseen to lack, in words, or None where it fits: room on the card
+    (card_mib); in RAM, its forward's page-locked bytes within what the store can lend."""
+    cap = card_mib(ctx)
+    if cap is not None and stage_mib(tokens) > cap:
+        return f"{stage_mib(tokens):,.0f} MiB of video memory, {cap:,.0f} MiB free"
+    needed, room = host_bytes(config, tokens), ctx.store.pinned_room()
+    if needed > room:
+        return f"{needed / MIB:,.0f} MiB of RAM, {room / MIB:,.0f} MiB free"
+    return None
+
+
+def stage_fits(ctx: Any, tokens: int, config: dict) -> bool:
+    return shortfall(ctx, tokens, config) is None
 
 
 # =====================================================================================================================
@@ -218,6 +259,13 @@ def tokens(vertices: torch.Tensor, faces: torch.Tensor, stage: int, config: dict
     coords, (center, factor) = mesh_patches(vertices, faces, stage, config["denoiser"]["patch_size"], NO_TOKEN_LIMIT,
                                             shrink=False)
     return coords, center, torch.as_tensor(factor, device=coords.device)
+
+
+def host_bytes(config: dict, tokens: int) -> int:
+    """Bytes of page-locked RAM the stage's forward needs for `tokens` tokens (the lean forward's skips)."""
+    from direct3d.models import lean
+
+    return lean.host_bytes(config["denoiser"], tokens)
 
 
 def condition(encoder: Any, picture: Any, sizes: list[int]) -> dict[str, torch.Tensor]:
@@ -276,11 +324,18 @@ def _given(ctx: Any, prop: Any) -> tuple[torch.Tensor, torch.Tensor]:
             given["faces"].to(device=ctx.device, dtype=torch.int32))
 
 
+def too_large(stage: int, count: int, lacks: str) -> str:
+    """The words of a prop that no stage fits: below the 1024 stage a refinement rewrites the shape instead of
+    sharpening it, and a mesh shrunk into fewer tokens comes out softer than the 1024 stage, so none is made."""
+    return (f"This shape is too large to refine with Direct3D-V3 on this PC: its {count:,} tokens at {stage} need "
+            f"{lacks}. Hi3D can refine it.")
+
+
 def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
          ) -> tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
     """The prop's stages and its tokens at the first one (coords, centre, factor): the request's stages as asked, or
-    the highest stage alone whose tokens `stage_fits` foresees under the cap (1536, else 1024; never a mesh shrunk to
-    fewer tokens). PropFailed (kind "oom") where not even the 1024 stage fits this card."""
+    the highest stage alone whose tokens `stage_fits` foresees (1536, else 1024; never a mesh shrunk to fewer
+    tokens). PropFailed (kind "oom") where not even the 1024 stage fits this PC (`too_large`)."""
     configs, request = ctx.engine.direct3d_stages, prop.req
     named = asked(request)
     if named:
@@ -288,15 +343,14 @@ def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
         if problem:
             raise _parts().PropFailed(f"Direct3D-V3: {problem}.", "input")
         return (named, *tokens(vertices, faces, named[0], configs[named[0]]))
-    counts = []
     for stage in (STAGES[-1], FALLBACK):
         found = tokens(vertices, faces, stage, configs[stage])
-        counts.append(f"{found[0].shape[0]:,} tokens at {stage}")
-        if stage_fits(ctx, found[0].shape[0]):
+        lacks = shortfall(ctx, found[0].shape[0], configs[stage])
+        if lacks is None:
             return ((stage,), *found)
+        count = found[0].shape[0]
         del found
-    raise _parts().PropFailed(f"Refining this shape with Direct3D-V3 needs more video memory than the card has free "
-                              f"({', '.join(counts)}).", "oom")
+    raise _parts().PropFailed(too_large(FALLBACK, count, lacks), "oom")
 
 
 def cond(ctx: Any, prop: Any, mode: str) -> None:
@@ -321,18 +375,27 @@ def cond(ctx: Any, prop: Any, mode: str) -> None:
 
 def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Tensor,
          generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
-    """One stage's sampling and extraction on the tokens `coords` (on the card)."""
+    """One stage's sampling and extraction on the tokens `coords` (on the card). The sampling borrows the forward's
+    page-locked RAM from the store and gives it back as it ends, whichever way."""
     config = ctx.engine.direct3d_stages[stage]
     context = ctx.take(prop, "d3d_cond")[f"c{config['image_size']}"]
     denoiser = _parts()._network(ctx, NETWORKS[stage])
+    nbytes = host_bytes(config, coords.shape[0])
     denoiser.lean_rows = TIGHT_LEAN_ROWS if mode != "normal" else LEAN_ROWS
+    denoiser.host_buffer = ctx.store.lend_pinned(nbytes)
     try:
         with torch.inference_mode():
             sdf = sample(denoiser, coords, context, generator, stage, config, _parts()._steps(ctx, prop, part, mode))
-            ctx.check()
-            return extract(sdf, coords, stage, config)
     finally:
-        denoiser.lean_rows = LEAN_ROWS
+        denoiser.lean_rows, denoiser.host_buffer = LEAN_ROWS, None
+        ctx.store.give_back(nbytes)
+    del context, denoiser
+    ctx.check()
+    if not beside(ctx, coords.shape[0]):
+        ctx.loader.drop(NETWORKS[stage])
+    torch.cuda.empty_cache()            # the sampler's cached blocks: marching cubes' tables are of other sizes
+    with torch.inference_mode():
+        return extract(sdf, coords, stage, config)
 
 
 def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: torch.Tensor,
@@ -371,15 +434,13 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
             prop.retreated = True
             return
         stored = store.get_small(prop.id, "d3d_coords")
-        coords, c, f = (stored[key].to(device) for key in ("coords", "center", "factor"))
-        center = torch.zeros(3, device=device) + c / torch.ones((), device=device)
-        factor = torch.ones((), device=device) * f
+        coords, center, factor = (stored[key].to(device) for key in ("coords", "center", "factor"))
         generator.manual_seed(int(prop.req.seed))
     else:
         before = {key: value.to(device) for key, value in
                   store.get_large(prop.id, mesh_key(stages[index - 1])).items()}
         coords, c, f = tokens(before["vertices"], before["faces"], stage, config)
-        if gives_up or not stage_fits(ctx, coords.shape[0]):
+        if gives_up or not stage_fits(ctx, coords.shape[0], config):
             _hand_over(ctx, prop, stages[index - 1], **before)
             _note_retreat(ctx, prop, stage, stages[index - 1])
             prop.retreated = True
@@ -402,13 +463,11 @@ def retreat(ctx: Any, prop: Any, mode: str) -> None:
     vertices, faces = _given(ctx, prop)
     coords, center, factor = tokens(vertices, faces, FALLBACK, config)
     del vertices, faces
-    if not stage_fits(ctx, coords.shape[0]):
-        raise _parts().PropFailed(f"Refining this shape with Direct3D-V3 needs more video memory than the card has "
-                                  f"free ({coords.shape[0]:,} tokens at {FALLBACK}).", "oom")
+    lacks = shortfall(ctx, coords.shape[0], config)
+    if lacks is not None:
+        raise _parts().PropFailed(too_large(FALLBACK, coords.shape[0], lacks), "oom")
     generator = torch.Generator(ctx.device).manual_seed(int(prop.req.seed))
     vertices, faces = _run(ctx, prop, mode, RETREAT_PART, FALLBACK, coords, generator)
-    center = torch.zeros(3, device=ctx.device) + center / torch.ones((), device=ctx.device)
-    factor = torch.ones((), device=ctx.device) * factor
     _hand_over(ctx, prop, FALLBACK, vertices, faces, center, factor)
 
 
