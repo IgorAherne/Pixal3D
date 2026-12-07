@@ -18,18 +18,17 @@ camera is assumed: the picture is cut to its outline and centred (prepare_image)
 the cross-attention learnt which side faces the viewer - the front towards +Z, Y up, the engine's frame. A picture of
 the shape's back is read with the shape turned half round (`from_back`), as for Hi3D.
 
-The networks run in fp16 as the checkpoint's own pipeline runs them (its w8g32 weights rebuilt to fp16 on the card),
-through the checkpoint's lean forward (direct3d/models/lean.py: the bits of LEAN_ROWS-token row blocks, the token table
-updated in place, the skips in page-locked RAM the store lends for the sampling). The attention kernels are
-direct3d/models/attention_kernels.py's, the linears plain nn.Linear: `on_card` is where a card without flash-attn's
-kernels or fp16 tensor cores gets other ones, and where the 3D panel's "Faster 3D generation" (`faster`) puts the
-linears and the attention on int8 kernels - a result outside exact rounding, off unless asked.
+The networks run through the checkpoint's lean forward (direct3d/models/lean.py: the bits of LEAN_ROWS-token row
+blocks, the token table updated in place, the skips in page-locked RAM the store lends for the sampling), on int8
+kernels wherever they run (`kernels`: the token-sized linears built from the file's own int8 weights, the attention
+as int8 Q.K^T), else in fp16 as the checkpoint's own pipeline runs them (its w8g32 weights rebuilt to fp16, flash-attn
+through direct3d/models/attention_kernels.py). `kernels` and `on_card` are where a card without those kernels gets
+other ones.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,17 +60,21 @@ WANTS = {part: ("d3d_cond",) for part in (*STAGE_PARTS, RETREAT_PART)}
 PRODUCES = {"d3d_cond": ("d3d_cond",)}
 
 # A stage part on the card, beside nothing else, as rules of the tokens (what PyTorch reserves at the peak of each
-# phase). The sampling: the weights (STAGE_WEIGHTS_MIB), the contexts, the lean forward's row-block temporaries and
-# its tables. Marching cubes and the hole filling: the sdf and tables that go by the faces (~115-140 a token), beside
-# the weights where they fit there, else after the network is let go (`beside`). Measured in the engine on an RTX 3060
-# under a 7,168 MiB cap, reserved: sampling 4,416 / 5,654 / 6,330 MiB at 55 k / 104 k / 131 k tokens (allocated
-# 17 KiB a token, the rest the allocator's blocks); the surface 4,429 MiB at 131 k tokens and 18.5 M faces. The RAM is
-# the forward's page-locked skips (host_bytes), which the store lends where the PC can spare them (pinned_room).
-SAMPLE_BASE_MIB = 3_150
+# phase), for the kernels `kernels` gives. The sampling: the weights (weights_mib), the contexts, the lean forward's
+# row-block temporaries and its tables, and the int8 attention's per-window copies where it runs. Marching cubes and
+# the hole filling: the sdf and tables that go by the faces (~115-140 a token), beside the weights where they fit
+# there, else after the network is let go (`beside`). Measured in the engine on an RTX 3060 under a 7,168 MiB cap,
+# sampling reserved at 55 k / 104 k / 131 k tokens: fp16 4,416 / 5,702 / 6,378 MiB; both int8 halves 3,496 / 4,786 /
+# 5,462; int8 linears alone 4,804 and int8 attention alone 5,854 at 104 k. The surface: 4,429 MiB at 131 k tokens and
+# 18.5 M faces. The RAM is the forward's page-locked skips (host_bytes), which the store lends where the PC can spare
+# them (pinned_room).
+SAMPLE_BASE_MIB = 769                       # without the weights
 SAMPLE_KIB_PER_TOKEN = 25.5
+INT8_ATTENTION_KIB_PER_TOKEN = 2.0          # ... more where the attention is int8
 MESH_BASE_MIB = 400                         # without the weights
 MESH_KIB_PER_TOKEN = 32.0
-STAGE_WEIGHTS_MIB = 2_381                   # where the loader cannot tell (refine.hand_over's room)
+STAGE_WEIGHTS_MIB = 2_381                   # a stage's network in fp16
+INT8_WEIGHTS_SAVED_MIB = 850                # ... less with its linears as int8 GEMMs (allocated: 827 MiB less)
 
 
 @dataclass(frozen=True)
@@ -172,12 +175,15 @@ def register(loader: Any, paths: Direct3DPaths) -> dict[int, dict]:
 
 
 def stage_network(config: dict, file: Path, device: str) -> Any:
-    """A stage's flow on the card in fp16, read tensor by tensor from its file (w8g32 rebuilt to fp16, or fp16 or
-    fp32 cast), its forward the lean one (with the layers lean.prepare reshapes for it)."""
+    """A stage's flow on the card, read tensor by tensor from its file: the linears `int8_layer` names as int8 GEMMs
+    made from the file's int8 weights where `kernels` says, every other weight in fp16 (w8g32 rebuilt to fp16, or
+    fp16 or fp32 cast); its forward the lean one (with the layers lean.prepare reshapes for it)."""
     from direct3d.models import lean
     from direct3d.models.checkpoint import load_denoiser
 
-    model = lean.prepare(load_denoiser(file, config["denoiser"], DTYPE, device=device))
+    linears = kernels(torch.device(device)).linears
+    model = lean.prepare(load_denoiser(file, config["denoiser"], DTYPE, device=device,
+                                       w8g32_linear=int8_from_file if linears else None))
     model.lean_rows = LEAN_ROWS
     return on_card(model)
 
@@ -190,80 +196,110 @@ def picture_encoder(folder: Path, device: str) -> Any:
 
 
 def on_card(model: Any) -> Any:
-    """The seam for the stages' linears and attention on this card: on an RTX 30xx or later the checkpoint's own
-    (fp16 nn.Linear, flash-attn through direct3d.models.attention_kernels), the model unchanged; where `faster` asks,
-    int8 kernels (`int8_linears`, `int8_attention`). An older card's kernels go in here."""
-    if faster():
-        int8_linears(model)
-        int8_attention(next(model.parameters()).device)
+    """The seam for the stages' kernels on this card, after `stage_network` built the linears `kernels` names: the
+    attention as int8 Q.K^T where `kernels` says (`int8_attention`), else the checkpoint's flash-attn through
+    direct3d.models.attention_kernels. An older card's kernels go in here and in `kernels`."""
+    device = next(model.parameters()).device
+    use = kernels(device)
+    if use.attention:
+        int8_attention(device)
+    if use.linears:
+        from ..modules import int8mm
+        count = sum(isinstance(layer, _int8_kernels().Int8Linear) for layer in model.modules())
+        print(f"[D3D] Direct3D-V3's {count} token-sized linears as int8 GEMMs made from the file's int8 weights "
+              f"({int8mm.kernel_name()})", flush=True)
     return model
 
 
 # =====================================================================================================================
-# Kernels outside exact rounding: only where the artist asks for them
+# The int8 kernels: on by default wherever they run
 # =====================================================================================================================
-# The int8 kernels move a refine's mesh as another seed would, by less (judged in the Direct3D-V3 speed notes), so
-# they follow the 3D panel's "Faster 3D generation" (PIXAL3D_COARSE_EXACT off), on every card alike, and within it
-# Pixal3D's own vetoes: PIXAL3D_INT8 off keeps the linears fp16, PIXAL3D_SAGE off keeps flash-attn.
+# They move a refine's mesh 5-7 times less than another seed does (judged in the Direct3D-V3 speed notes) and make a
+# step ~40 % shorter, so they run as Hi3D's do, on every card where they pass their checks; Pixal3D's vetoes turn
+# their halves off: PIXAL3D_INT8 off keeps the linears fp16, PIXAL3D_SAGE off keeps flash-attn (the exact path).
 
 INT8_SKIPS = ("attn2.to_k", "attn2.to_v")       # the context's keys and values: 9,221 rows, made once a block
 
 
-def faster() -> bool:
-    """Whether the artist asked for faster 3D generation outside exact rounding (PIXAL3D_COARSE_EXACT off)."""
-    return os.environ.get("PIXAL3D_COARSE_EXACT", "").strip().lower() in ("0", "off", "false", "no")
+@dataclass(frozen=True)
+class Kernels:
+    """Which of the int8 kernels the stages run in this process; the loading and the memory rule go by it."""
+    linears: bool           # the token-sized linears as int8 GEMMs (`int8_from_file`)
+    attention: bool         # the self- and cross-attention as int8 Q.K^T (`int8_attention`)
 
 
-def int8_linears(model: Any) -> int:
-    """The token-sized linears of the blocks and of the decoder's attention as int8 GEMMs with one scale per token
-    and output channel (sparc3d.nn.int8_linear on Pixal3D's int8mm kernels, the weights quantised from their fp16
-    form: 1.3 GB on the card instead of 2.4), where PIXAL3D_INT8 is not off and the card runs them. Returns how many
-    were converted."""
-    from ..modules import int8, int8mm
+_checked: dict[str, tuple[bool, str]] = {}       # the int8 attention's check per card, once a process
 
-    if int8.policy() is None or not int8.available(next(model.parameters()).device):
-        return 0
+
+def kernels(device: torch.device) -> Kernels:
+    """The int8 kernels on `device`: each half where its veto is not set, Hi3D's code (sparc3d, which holds them) is
+    on the path and the card passes the kernel's check; none off the card."""
+    from ..modules import int8, sage
+
+    device = torch.device(device)
+    if device.type != "cuda" or _int8_kernels() is None:
+        return Kernels(False, False)
+    linears = int8.policy() is not None and int8.available(device)
+    attention = False
+    if sage.from_env():
+        key = str(device)
+        if key not in _checked:
+            from sparc3d.nn.sparse.attention import int8_attention as kernel
+            _checked[key] = kernel.self_check(device)
+            if not _checked[key][0]:
+                print(f"[D3D] int8 attention is off on this card: {_checked[key][1]}", flush=True)
+        attention = _checked[key][0]
+    return Kernels(linears, attention)
+
+
+def _int8_kernels() -> Any:
+    """sparc3d.nn.int8_linear with Pixal3D's int8mm kernels installed (Hi3D's code, on the path once the engine
+    registered Hi3D), or None where Hi3D's code is not there."""
     try:
-        from sparc3d.nn import int8_linear      # Hi3D's code (on the path once the engine registered Hi3D)
+        from sparc3d.nn import int8_linear
     except ImportError:
-        print("[D3D] the int8 linears need Hi3D's code: Direct3D-V3's linears stay fp16", flush=True)
-        return 0
-    int8_linear.install(int8mm)
-    count = 0
-    for name, module in list(model.named_modules()):
-        if not name.startswith(("blocks.", "decoder.res_blocks.")):
-            continue
-        for child, layer in list(module.named_children()):
-            path = f"{name}.{child}"
-            if (isinstance(layer, torch.nn.Linear) and not path.endswith(INT8_SKIPS)
-                    and layer.in_features % 16 == 0 and layer.out_features % 16 == 0):
-                setattr(module, child, int8_linear.Int8Linear(layer, "rows"))
-                count += 1
-    torch.cuda.empty_cache()
-    print(f"[D3D] Direct3D-V3's {count} token-sized linears as int8 GEMMs ({int8mm.kernel_name()}; Faster 3D "
-          f"generation)", flush=True)
-    return count
+        if "sparc3d" not in _checked:
+            _checked["sparc3d"] = (False, "")
+            print("[D3D] the int8 kernels need Hi3D's code: Direct3D-V3 runs in fp16 with flash-attn", flush=True)
+        return None
+    if int8_linear.KERNELS is None:
+        from ..modules import int8mm
+        int8_linear.install(int8mm)
+    return int8_linear
 
 
-def int8_attention(device: torch.device) -> bool:
+def int8_layer(name: str, out_features: int, in_features: int) -> bool:
+    """Whether the linear `name` runs as an int8 GEMM: the token-sized linears of the blocks and of the decoder's
+    attention and compaction (not the context's keys and values, nor the decoder's modulation, which lean.prepare
+    reorders); the GEMMs want both sizes in multiples of 16."""
+    return (name.startswith(("blocks.", "decoder.res_blocks.")) and not name.endswith(INT8_SKIPS)
+            and not (name.startswith("decoder.") and ".adaLN_modulation." in name)
+            and out_features % 16 == 0 and in_features % 16 == 0)
+
+
+def int8_from_file(name: str, q: torch.Tensor, s: torch.Tensor, bias: torch.Tensor | None) -> Any:
+    """load_denoiser's hook: the linear `name`, where `int8_layer` names it, as an int8 GEMM with one scale per output
+    channel made from the file's own int8 weights (w8g32: int8 and a scale per 32 inputs) through fp32, never fp16:
+    the fp16 copies are not made, so they leave no holes in the card's pool. None for any other layer."""
+    from direct3d.models.checkpoint import dequantize_w8g32
+
+    if not int8_layer(name, *q.shape):
+        return None
+    source = torch.nn.Linear(q.shape[1], q.shape[0], bias=bias is not None, device="meta")
+    source.weight = torch.nn.Parameter(dequantize_w8g32(q, s, torch.float32), requires_grad=False)
+    source.bias = torch.nn.Parameter(bias, requires_grad=False) if bias is not None else None
+    layer = _int8_kernels().Int8Linear(source, "rows")
+    layer.dtype = DTYPE                         # the rows it takes, and its fallback's weights
+    return layer
+
+
+def int8_attention(device: torch.device) -> None:
     """Direct3D-V3's self- and cross-attention as int8 Q.K^T with fp16 P.V at its own head size, 96 (sparc3d's
-    kernel, sm_80 on) where PIXAL3D_SAGE is not off and the kernel passes its check; a window under the kernel's
-    least row count keeps flash-attn. Sets direct3d.models.attention_kernels' functions (the whole process)."""
-    from ..modules import sage
-
-    if not sage.from_env():
-        return False
+    kernel, sm_80 on); a window under the kernel's least row count keeps flash-attn. Sets
+    direct3d.models.attention_kernels' functions (the whole process)."""
     from direct3d.models import attention_kernels
-    try:
-        from sparc3d.nn.sparse.attention import int8_attention as kernel
-    except ImportError:
-        print("[D3D] the int8 attention needs Hi3D's code: Direct3D-V3's attention stays flash-attn", flush=True)
-        return False
+    from sparc3d.nn.sparse.attention import int8_attention as kernel
 
-    ok, why = kernel.self_check(device)
-    if not ok:
-        print(f"[D3D] int8 attention is off on this card: {why}", flush=True)
-        return False
     flash = attention_kernels._flash
 
     def fits(q):
@@ -291,17 +327,23 @@ def int8_attention(device: torch.device) -> bool:
         return windows_varlen(qkv.flatten(0, 1), cu, n).unflatten(0, (b, n))
 
     attention_kernels.cross, attention_kernels.windows_varlen, attention_kernels.windows = cross, windows_varlen, windows
-    print("[D3D] Direct3D-V3's attention as int8 Q.K^T, fp16 P.V at head size 96 (Faster 3D generation)", flush=True)
-    return True
+    print("[D3D] Direct3D-V3's attention as int8 Q.K^T, fp16 P.V at head size 96", flush=True)
 
 
 # =====================================================================================================================
 # The memory rule
 # =====================================================================================================================
 
-def sample_mib(tokens: int) -> float:
-    """What a stage's sampling of `tokens` tokens reserves on the card at its peak, its weights included."""
-    return SAMPLE_BASE_MIB + tokens * SAMPLE_KIB_PER_TOKEN / 1024
+def weights_mib(use: Kernels) -> float:
+    """A stage's network on the card, as `use` builds it."""
+    return STAGE_WEIGHTS_MIB - (INT8_WEIGHTS_SAVED_MIB if use.linears else 0)
+
+
+def sample_mib(tokens: int, use: Kernels) -> float:
+    """What a stage's sampling of `tokens` tokens on the kernels `use` reserves on the card at its peak, its weights
+    included."""
+    per_token = SAMPLE_KIB_PER_TOKEN + (INT8_ATTENTION_KIB_PER_TOKEN if use.attention else 0)
+    return weights_mib(use) + SAMPLE_BASE_MIB + tokens * per_token / 1024
 
 
 def mesh_mib(tokens: int) -> float:
@@ -310,10 +352,10 @@ def mesh_mib(tokens: int) -> float:
     return MESH_BASE_MIB + tokens * MESH_KIB_PER_TOKEN / 1024
 
 
-def stage_mib(tokens: int) -> float:
+def stage_mib(tokens: int, use: Kernels) -> float:
     """What a stage's part of `tokens` tokens reserves on the card at its peak: its sampling, or its surface where
     that is larger (made after the network is let go where it does not fit beside it)."""
-    return max(sample_mib(tokens), mesh_mib(tokens))
+    return max(sample_mib(tokens, use), mesh_mib(tokens))
 
 
 def card_mib(ctx: Any) -> float | None:
@@ -329,15 +371,15 @@ def beside(ctx: Any, tokens: int) -> bool:
     """Whether the surface of `tokens` tokens is foreseen to fit beside the stage's network (kept for the next prop),
     or the network is let go first (loaded again by the next prop of the stage)."""
     cap = card_mib(ctx)
-    return cap is None or mesh_mib(tokens) + STAGE_WEIGHTS_MIB <= cap
+    return cap is None or mesh_mib(tokens) + weights_mib(kernels(ctx.device)) <= cap
 
 
 def shortfall(ctx: Any, tokens: int, config: dict) -> str | None:
     """What a stage of `tokens` tokens is foreseen to lack, in words, or None where it fits: room on the card
     (card_mib); in RAM, its forward's page-locked bytes within what the store can lend."""
-    cap = card_mib(ctx)
-    if cap is not None and stage_mib(tokens) > cap:
-        return f"{stage_mib(tokens):,.0f} MiB of video memory, {cap:,.0f} MiB free"
+    cap, needed = card_mib(ctx), stage_mib(tokens, kernels(ctx.device))
+    if cap is not None and needed > cap:
+        return f"{needed:,.0f} MiB of video memory, {cap:,.0f} MiB free"
     needed, room = host_bytes(config, tokens), ctx.store.pinned_room()
     if needed > room:
         return f"{needed / MIB:,.0f} MiB of RAM, {room / MIB:,.0f} MiB free"
@@ -503,7 +545,7 @@ def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Te
 def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: torch.Tensor,
                center: torch.Tensor, factor: torch.Tensor) -> None:
     size = getattr(ctx.loader, "size_mib", None)
-    held = (size(NETWORKS[stage]) if size is not None else None) or STAGE_WEIGHTS_MIB
+    held = (size(NETWORKS[stage]) if size is not None else None) or weights_mib(kernels(ctx.device))
     vertices = given_frame(vertices, center, factor)
     refine.hand_over(ctx, prop, np.ascontiguousarray(vertices.double().cpu().numpy()),
                      np.ascontiguousarray(faces.long().cpu().numpy()), FACE_TARGET, from_back(prop.req), held)
