@@ -23,7 +23,7 @@ blocks, the token table updated in place, the skips in page-locked RAM the store
 kernels wherever they run (`kernels`: the token-sized linears built from the file's own int8 weights, the attention
 as int8 Q.K^T), else in fp16 as the checkpoint's own pipeline runs them (its w8g32 weights rebuilt to fp16, flash-attn
 through direct3d/models/attention_kernels.py). Which kernels a card gets is decided by its class alone (`kernels`,
-CARDS): a card without flash-attn's or the int8 Q.K^T kernel's (an RTX 20xx) gets others.
+CARDS): a card without flash-attn's or the int8 Q.K^T kernel's (an RTX 20xx, a GTX 10xx) gets others.
 """
 
 from __future__ import annotations
@@ -193,10 +193,13 @@ def stage_network(config: dict, file: Path, device: str) -> Any:
 
 
 def picture_encoder(folder: Path, device: str) -> Any:
-    """DINOv3 ViT-H+/16 in fp16 on the card, as the checkpoint's pipeline builds it."""
+    """DINOv3 ViT-H+/16 in fp16 on the card, as the checkpoint's pipeline builds it; its attention as the card's
+    class runs it (`encoder`)."""
     from direct3d.models.image_encoder import DINOv3FeatureExtractor
 
-    return DINOv3FeatureExtractor(str(folder), dtype=DTYPE, local_files_only=True).to(device)
+    encoder = DINOv3FeatureExtractor(str(folder), dtype=DTYPE, local_files_only=True).to(device)
+    CARDS.get(card_class(), OtherCard).encoder(encoder)
+    return encoder
 
 
 def on_card(model: Any) -> Any:
@@ -204,7 +207,7 @@ def on_card(model: Any) -> Any:
     attention the card's class installs for what `kernels` says (direct3d.models.attention_kernels' functions)."""
     device = next(model.parameters()).device
     use = kernels(device)
-    CARDS.get(use.card, OtherCard).install(device, use)
+    CARDS.get(use.card, OtherCard).install(model, device, use)
     if use.linears:
         from ..modules import int8mm
         count = sum(isinstance(layer, _int8_kernels().Int8Linear) for layer in model.modules())
@@ -308,9 +311,13 @@ class Ampere:
         return Kernels(linears, attention, "ampere")
 
     @staticmethod
-    def install(device: torch.device, use: Kernels) -> None:
+    def install(model: Any, device: torch.device, use: Kernels) -> None:
         if use.attention:
             int8_attention(device)
+
+    @staticmethod
+    def encoder(model: Any) -> None:
+        """DINOv3 as the checkpoint runs it."""
 
 
 class Turing:
@@ -326,11 +333,15 @@ class Turing:
         return Kernels(_int8_linears(device), sage.from_env() and sage.ready(device), "turing")
 
     @staticmethod
-    def install(device: torch.device, use: Kernels) -> None:
+    def install(model: Any, device: torch.device, use: Kernels) -> None:
         if use.attention:
             set_attention(old_card_attention, "SageAttention's kernel for the card, the heads padded 96 -> 128")
         else:
             set_attention(sdpa, "PyTorch's SDPA in fp16")
+
+    @staticmethod
+    def encoder(model: Any) -> None:
+        """DINOv3 as the checkpoint runs it."""
 
 
 class OtherCard:
@@ -341,11 +352,50 @@ class OtherCard:
         return Kernels(False, False, card_class())
 
     @staticmethod
-    def install(device: torch.device, use: Kernels) -> None:
+    def install(model: Any, device: torch.device, use: Kernels) -> None:
         set_attention(sdpa, "PyTorch's SDPA in fp16")
 
+    @staticmethod
+    def encoder(model: Any) -> None:
+        """DINOv3 as the checkpoint runs it."""
 
-CARDS = {"ampere": Ampere, "turing": Turing}
+
+class Pascal:
+    """A GTX 10xx (sm_61): no flash-attn kernels, fp16 arithmetic at a sixty-fourth of the fp32 rate where a kernel
+    computes in fp16 (PyTorch's fp16 SDPA takes ~20 times as long as its fp32 one), and cuBLAS's fp16 GEMMs are not to
+    be trusted here (`Fp32Linear`). The token-sized linears on int8mm's GEMM for the card (pixal3d_kernels' dp4a
+    kernel: OldCardGemms), every other GEMM in fp32 with its weights kept fp16 (`fp32_gemms`); the attention
+    SageAttention's Pascal kernel with the heads padded as Hi3D's (`old_card_attention`) where PIXAL3D_SAGE is on and
+    the install's calibration ran it here, PyTorch's SDPA in fp32 otherwise (`fp32_attention`). The exact path
+    (PIXAL3D_INT8=off PIXAL3D_SAGE=off): every GEMM and the attention in fp32. The activations stay fp16. DINOv3 the
+    same way (`encoder`)."""
+
+    @staticmethod
+    def kernels(device: torch.device) -> Kernels:
+        from ..modules import sage
+
+        return Kernels(_int8_linears(device), sage.from_env() and sage.ready(device), "pascal")
+
+    @staticmethod
+    def install(model: Any, device: torch.device, use: Kernels) -> None:
+        fp32_gemms(model)
+        if use.attention:
+            set_attention(pascal_attention, "SageAttention's Pascal kernel, the heads padded 96 -> 128")
+        else:
+            set_attention(fp32_attention, "PyTorch's SDPA in fp32")
+
+    @staticmethod
+    def encoder(model: Any) -> None:
+        """DINOv3's GEMMs in fp32 (`fp32_gemms`, its weights kept fp16) and its attention by PyTorch's SDPA in fp32
+        (`_fp32_sdpa`)."""
+        from transformers import AttentionInterface
+
+        fp32_gemms(model)
+        AttentionInterface.register(FP32_SDPA, _fp32_sdpa)
+        model.backbone.config._attn_implementation = FP32_SDPA
+
+
+CARDS = {"ampere": Ampere, "turing": Turing, "pascal": Pascal}
 
 
 def set_attention(attend: Any, words: str) -> None:
@@ -392,6 +442,104 @@ def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tor
     cannot take."""
     out = hi3d.old_card_attention(q[None], k[None], v[None])
     return sdpa(q, k, v) if out is None else out[0]
+
+
+# ---- a GTX 10xx's own -----------------------------------------------------------------------------------------------
+
+def pascal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """One sequence's attention on a GTX 10xx: SageAttention's Pascal kernel (`old_card_attention`), or
+    `fp32_attention` for a window under the kernel's least row count."""
+    from ..modules import sage
+
+    if min(len(q), len(k)) >= sage.MIN_TOKENS:
+        return old_card_attention(q, k, v)
+    return fp32_attention(q, k, v)
+
+
+def fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """One sequence's attention, q [N, H, D], k and v [L, H, D], by PyTorch's SDPA on contiguous [1, H, N, D] fp32
+    copies (its memory-efficient kernel wants four dimensions; strided views take ~2.6 times as long here), autocast
+    held off (it would run SDPA in fp16, which crawls on a GTX 10xx): the answer in q's dtype and layout."""
+    def heads(t):
+        return t.transpose(0, 1)[None].to(torch.float32, memory_format=torch.contiguous_format)
+
+    with torch.autocast("cuda", enabled=False):
+        out = F.scaled_dot_product_attention(heads(q), heads(k), heads(v))
+    return out[0].transpose(0, 1).to(q.dtype)
+
+
+FP32_SLAB_VALUES = 4096 * 6144     # inputs or outputs a time through an fp32 GEMM (~100 MiB of fp32 copies)
+
+
+def fp32_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """F.linear computed in fp32 on fp16 weights (cast at each call), in slabs of rows, the answer fp16. On a GTX 10xx
+    cuBLAS's fp16 GEMM reads out of bounds at the blocks' MLP widths (maxwell_fp16_sgemm_fp16_32x128_tn: fc2's K 6,144
+    into 1,536 at 8k - 16k rows, compute-sanitizer; cuBLAS 12.6 and 12.8, cuBLASLt too), which faults where its
+    operand ends a memory segment, and was seen to write a stray NaN into the decoder's modulation; its fp32 GEMM
+    reads in bounds, computes as the fp16 one does inside (fp32 products and sums), and is faster on this card."""
+    k, n = weight.shape[1], weight.shape[0]
+    rows = x.reshape(-1, k)
+    out = torch.empty((len(rows), n), dtype=DTYPE, device=x.device)
+    slab = max(1, FP32_SLAB_VALUES // max(k, n))
+    with torch.autocast("cuda", enabled=False):
+        weight = weight.float()
+        bias = None if bias is None else bias.float()
+        for start in range(0, len(rows), slab):
+            part = slice(start, start + slab)
+            out[part] = F.linear(rows[part].float(), weight, bias)
+    return out.view(*x.shape[:-1], n)
+
+
+class Fp32Linear(torch.nn.Module):
+    """An nn.Linear through `fp32_linear` (its weights stay as they are)."""
+
+    def __init__(self, layer: torch.nn.Linear):
+        super().__init__()
+        self.weight, self.bias = layer.weight, layer.bias
+        self.in_features, self.out_features = layer.in_features, layer.out_features
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return fp32_linear(x, self.weight, self.bias)
+
+
+def fp32_gemms(model: Any) -> int:
+    """Every nn.Linear of `model` as an Fp32Linear, and the decoder blocks' modulations (lean.Modulation, whose GEMMs
+    are its own) through `fp32_linear`: a GTX 10xx's GEMMs where they are not int8. Returns how many layers."""
+    count = 0
+    for module in list(model.modules()):
+        for child, layer in list(module.named_children()):
+            if type(layer) is torch.nn.Linear:
+                setattr(module, child, Fp32Linear(layer))
+                count += 1
+    decoder = getattr(model, "decoder", None)
+    for block in getattr(decoder, "res_blocks", ()):
+        modulation = block.adaLN_modulation
+        if hasattr(modulation, "group") and hasattr(modulation, "cut"):
+            modulation.group = lambda y, which, m=modulation: _fp32_modulation(m, y, which)
+            count += 1
+    return count
+
+
+def _fp32_modulation(modulation: Any, y: torch.Tensor, which: int) -> tuple[torch.Tensor, ...]:
+    """lean.Modulation.group through `fp32_linear`: the modulation group `which` of rows y (0: shift, scale; 1: gate,
+    shift, scale, MLP gate), each [rows, patches, channels]."""
+    columns = slice(0, modulation.cut) if which == 0 else slice(modulation.cut, None)
+    out = fp32_linear(F.silu(y), modulation.weight[columns], modulation.bias[columns])
+    return out.reshape(len(y), modulation.patches, -1, modulation.channels).unbind(dim=2)
+
+
+FP32_SDPA = "spellcast_fp32_sdpa"       # transformers' name of `_fp32_sdpa` (AttentionInterface)
+
+
+def _fp32_sdpa(module: Any, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attention_mask: Any,
+               scaling: float | None = None, dropout: float = 0.0, **kwargs: Any) -> tuple[torch.Tensor, None]:
+    """transformers' attention function (q, k, v [B, H, N, D]) -> ([B, N, H, D], None), as its own SDPA's, on fp32
+    copies with autocast held off; the answer in q's dtype."""
+    with torch.autocast("cuda", enabled=False):
+        out = F.scaled_dot_product_attention(
+            query.float(), key.float(), value.float(),
+            attn_mask=None if attention_mask is None else attention_mask.float(), scale=scaling)
+    return out.to(query.dtype).transpose(1, 2).contiguous(), None
 
 
 def int8_layer(name: str, out_features: int, in_features: int) -> bool:
