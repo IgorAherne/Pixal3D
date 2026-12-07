@@ -64,8 +64,8 @@ PRODUCES = {"d3d_cond": ("d3d_cond",)}
 # row-block temporaries and its tables, and the int8 attention's per-window copies where it runs. Marching cubes and
 # the hole filling: the sdf and tables that go by the faces (~115-140 a token), beside the weights where they fit
 # there, else after the network is let go (`beside`). Measured in the engine on an RTX 3060 under a 7,168 MiB cap,
-# sampling reserved at 55 k / 104 k / 131 k tokens: fp16 4,416 / 5,702 / 6,378 MiB; both int8 halves 3,496 / 4,786 /
-# 5,462; int8 linears alone 4,804 and int8 attention alone 5,854 at 104 k. The surface: 4,429 MiB at 131 k tokens and
+# sampling reserved at 55 k / 104 k / 131 k tokens: fp16 4,416 / 5,702 / 6,378 MiB; both int8 halves 3,514 / 4,974 /
+# 5,114; int8 linears alone 4,974 and int8 attention alone 5,854 at 104 k. The surface: 4,429 MiB at 131 k tokens and
 # 18.5 M faces. The RAM is the forward's page-locked skips (host_bytes), which the store lends where the PC can spare
 # them (pinned_room).
 SAMPLE_BASE_MIB = 769                       # without the weights
@@ -74,7 +74,7 @@ INT8_ATTENTION_KIB_PER_TOKEN = 2.0          # ... more where the attention is in
 MESH_BASE_MIB = 400                         # without the weights
 MESH_KIB_PER_TOKEN = 32.0
 STAGE_WEIGHTS_MIB = 2_381                   # a stage's network in fp16
-INT8_WEIGHTS_SAVED_MIB = 850                # ... less with its linears as int8 GEMMs (allocated: 827 MiB less)
+INT8_WEIGHTS_SAVED_MIB = 700                # ... less with its linears as int8 GEMMs (allocated: 827 MiB less)
 
 
 @dataclass(frozen=True)
@@ -282,18 +282,18 @@ def int8_layer(name: str, out_features: int, in_features: int) -> bool:
 
 def int8_from_file(name: str, q: torch.Tensor, s: torch.Tensor, bias: torch.Tensor | None) -> Any:
     """load_denoiser's hook: the linear `name`, where `int8_layer` names it, as an int8 GEMM with one scale per output
-    channel made from the file's own int8 weights (w8g32: int8 and a scale per 32 inputs) through fp32, never fp16:
-    the fp16 copies are not made, so they leave no holes in the card's pool. None for any other layer."""
+    channel made from the file's own int8 weights (w8g32: int8 and a scale per 32 inputs), one layer at a time: the
+    fp16 model is never on the card, so its copies leave no holes in the card's pool (~700 MiB less reserved). The
+    weight passes through its fp16 value, as the fp16 model's would: the same int8 GEMMs (through fp32 instead, the
+    meshes were no closer to the exact ones). None for any other layer."""
     from direct3d.models.checkpoint import dequantize_w8g32
 
     if not int8_layer(name, *q.shape):
         return None
-    source = torch.nn.Linear(q.shape[1], q.shape[0], bias=bias is not None, device="meta")
-    source.weight = torch.nn.Parameter(dequantize_w8g32(q, s, torch.float32), requires_grad=False)
+    source = torch.nn.Linear(q.shape[1], q.shape[0], bias=bias is not None, device="meta", dtype=DTYPE)
+    source.weight = torch.nn.Parameter(dequantize_w8g32(q, s, DTYPE), requires_grad=False)
     source.bias = torch.nn.Parameter(bias, requires_grad=False) if bias is not None else None
-    layer = _int8_kernels().Int8Linear(source, "rows")
-    layer.dtype = DTYPE                         # the rows it takes, and its fallback's weights
-    return layer
+    return _int8_kernels().Int8Linear(source, "rows")
 
 
 def int8_attention(device: torch.device) -> None:
