@@ -67,8 +67,9 @@ PRODUCES = {"d3d_cond": ("d3d_cond",)}
 # there, else after the network is let go (`beside`). Measured in the engine on an RTX 3060 under a 7,168 MiB cap,
 # sampling reserved at 55 k / 104 k / 131 k tokens: fp16 4,416 / 5,702 / 6,378 MiB; both int8 halves 3,514 / 4,974 /
 # 5,114; int8 linears alone 4,974 and int8 attention alone 5,854 at 104 k. The surface: 4,429 MiB at 131 k tokens and
-# 18.5 M faces. The RAM is the forward's page-locked skips (host_bytes), which the store lends where the PC can spare
-# them (pinned_room).
+# 18.5 M faces. On a GTX 1080 (the Pascal class) the int8 + SageAttention path reserved 3,794 / 4,986 MiB at 55 k /
+# 104 k tokens, inside the int8 rule; its fp32 GEMMs where the linears are not int8 add their slab copies. The RAM is
+# the forward's page-locked skips (host_bytes), which the store lends where the PC can spare them (pinned_room).
 SAMPLE_BASE_MIB = 769                       # without the weights
 SAMPLE_KIB_PER_TOKEN = 25.5
 INT8_ATTENTION_KIB_PER_TOKEN = 2.0          # ... more where the attention is int8
@@ -76,6 +77,8 @@ MESH_BASE_MIB = 400                         # without the weights
 MESH_KIB_PER_TOKEN = 32.0
 STAGE_WEIGHTS_MIB = 2_381                   # a stage's network in fp16
 INT8_WEIGHTS_SAVED_MIB = 700                # ... less with its linears as int8 GEMMs (allocated: 827 MiB less)
+FP32_GEMMS_MIB = 250                        # ... more on a GTX 10xx whose linears are not int8 (fp32_linear's slabs
+#                                             and weight casts; the exact Boy at 55 k reserved 4,586 against 4,528)
 
 
 @dataclass(frozen=True)
@@ -617,7 +620,8 @@ def sample_mib(tokens: int, use: Kernels) -> float:
     """What a stage's sampling of `tokens` tokens on the kernels `use` reserves on the card at its peak, its weights
     included."""
     per_token = SAMPLE_KIB_PER_TOKEN + (INT8_ATTENTION_KIB_PER_TOKEN if use.attention else 0)
-    return weights_mib(use) + SAMPLE_BASE_MIB + tokens * per_token / 1024
+    fp32_gemms = FP32_GEMMS_MIB if use.card == "pascal" and not use.linears else 0
+    return weights_mib(use) + SAMPLE_BASE_MIB + fp32_gemms + tokens * per_token / 1024
 
 
 def mesh_mib(tokens: int) -> float:
