@@ -421,7 +421,8 @@ def _note_retreat(ctx: Any, prop: Any, stage: int, kept: int | None) -> None:
 def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
     """Stage `stage` of the prop's plan. Its tokens: d3d_cond's for the first stage, else the stage before's mesh
     voxelized again; a later stage foreseen not to fit keeps the stage before's mesh. The 1536 stage that ran out of
-    memory (its tight rung) is given up the same way - for the fallback stage alone where it was alone (`retreat`)."""
+    memory (its tight rung), or asked for alone and foreseen not to fit, is given up the same way - for the fallback
+    stage alone where it was alone (`retreat`)."""
     store, device, part = ctx.store, ctx.device, STAGE_PARTS[STAGES.index(stage)]
     stages = planned(prop)
     index = stages.index(stage)
@@ -429,12 +430,12 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
     gives_up = mode != "normal" and stage == STAGES[-1]     # (an attempt at the full stage ran out of memory)
     generator = torch.Generator(device)
     if index == 0:
-        if gives_up:
+        stored = store.get_small(prop.id, "d3d_coords")
+        coords, center, factor = (stored[key].to(device) for key in ("coords", "center", "factor"))
+        if gives_up or (stage == STAGES[-1] and not stage_fits(ctx, coords.shape[0], config)):
             _note_retreat(ctx, prop, stage, None)
             prop.retreated = True
             return
-        stored = store.get_small(prop.id, "d3d_coords")
-        coords, center, factor = (stored[key].to(device) for key in ("coords", "center", "factor"))
         generator.manual_seed(int(prop.req.seed))
     else:
         before = {key: value.to(device) for key, value in
