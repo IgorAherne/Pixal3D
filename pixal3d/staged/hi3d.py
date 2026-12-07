@@ -258,15 +258,15 @@ class OldCardGemms:
             raise ValueError(f"the old cards' int8 GEMM takes per-row scales and writes fp16, not {out} (group {group})")
         return _int8mm().int8_linear((xq, xs), w_q, w_s, bias, gelu=gelu, out_dtype=torch.float16)
 
-    @staticmethod
+    @classmethod
     @torch.no_grad()
-    def ready(device: torch.device) -> tuple[bool, str]:
+    def ready(cls, device: torch.device) -> tuple[bool, str]:
         int8mm = _int8mm()
         ok, why = int8mm.ready(device)
         if not ok:
             return ok, why
         g = torch.Generator(device=device).manual_seed(0)
-        for k, n in OldCardGemms.WIDTHS:
+        for k, n in cls.WIDTHS:
             why = OldCardGemms._problem_at(int8mm, k, n, device, g)
             if why:
                 return False, why

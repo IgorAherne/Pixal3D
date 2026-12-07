@@ -22,8 +22,8 @@ The networks run through the checkpoint's lean forward (direct3d/models/lean.py:
 blocks, the token table updated in place, the skips in page-locked RAM the store lends for the sampling), on int8
 kernels wherever they run (`kernels`: the token-sized linears built from the file's own int8 weights, the attention
 as int8 Q.K^T), else in fp16 as the checkpoint's own pipeline runs them (its w8g32 weights rebuilt to fp16, flash-attn
-through direct3d/models/attention_kernels.py). `kernels` and `on_card` are where a card without those kernels gets
-other ones.
+through direct3d/models/attention_kernels.py). Which kernels a card gets is decided by its class alone (`kernels`,
+CARDS): a card without flash-attn's or the int8 Q.K^T kernel's (an RTX 20xx) gets others.
 """
 
 from __future__ import annotations
@@ -36,8 +36,9 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
-from . import refine
+from . import hi3d, refine
 from .refine import half_turn
 
 STAGES = (512, 1024, 1536)                  # the checkpoint's stages, each named by its grid
@@ -200,12 +201,10 @@ def picture_encoder(folder: Path, device: str) -> Any:
 
 def on_card(model: Any) -> Any:
     """The seam for the stages' kernels on this card, after `stage_network` built the linears `kernels` names: the
-    attention as int8 Q.K^T where `kernels` says (`int8_attention`), else the checkpoint's flash-attn through
-    direct3d.models.attention_kernels. An older card's kernels go in here and in `kernels`."""
+    attention the card's class installs for what `kernels` says (direct3d.models.attention_kernels' functions)."""
     device = next(model.parameters()).device
     use = kernels(device)
-    if use.attention:
-        int8_attention(device)
+    CARDS.get(use.card, OtherCard).install(device, use)
     if use.linears:
         from ..modules import int8mm
         count = sum(isinstance(layer, _int8_kernels().Int8Linear) for layer in model.modules())
@@ -228,47 +227,171 @@ INT8_SKIPS = ("attn2.to_k", "attn2.to_v")       # the context's keys and values:
 class Kernels:
     """Which of the int8 kernels the stages run in this process; the loading and the memory rule go by it."""
     linears: bool           # the token-sized linears as int8 GEMMs (`int8_from_file`)
-    attention: bool         # the self- and cross-attention as int8 Q.K^T (`int8_attention`)
+    attention: bool         # the self- and cross-attention as int8 Q.K^T (the card class's kernel)
+    card: str = "ampere"    # the card's class (`card_class`), whose kernels these are (CARDS)
 
 
 _checked: dict[str, tuple[bool, str]] = {}       # the int8 attention's check per card, once a process
 
 
-def kernels(device: torch.device) -> Kernels:
-    """The int8 kernels on `device`: each half where its veto is not set, Hi3D's code (sparc3d, which holds them) is
-    on the path and the card passes the kernel's check; none off the card."""
-    from ..modules import int8, sage
+def card_class() -> str:
+    """The card's class, as modules/precision.py's profile names it (PIXAL3D_CARD_SM names another card in tests):
+    "ampere" (sm_80 on: RTX 30xx and later), "turing" (sm_7x: RTX 20xx), "pascal" (GTX 10xx)."""
+    from ..modules import precision
 
-    device = torch.device(device)
+    return precision.profile().name
+
+
+def kernels(device: torch.device) -> Kernels:
+    """The kernels on `device`, decided by the card's class alone (CARDS; a class without its own: OtherCard): each
+    int8 half where its veto is not set, Hi3D's code (sparc3d, which holds the int8 layers) is on the path and the
+    card passes the kernel's check; none off the card."""
+    device, card = torch.device(device), card_class()
     if device.type != "cuda" or _int8_kernels() is None:
-        return Kernels(False, False)
-    linears = int8.policy() is not None and int8.available(device)
-    attention = False
-    if sage.from_env():
-        key = str(device)
-        if key not in _checked:
-            from sparc3d.nn.sparse.attention import int8_attention as kernel
-            _checked[key] = kernel.self_check(device)
-            if not _checked[key][0]:
-                print(f"[D3D] int8 attention is off on this card: {_checked[key][1]}", flush=True)
-        attention = _checked[key][0]
-    return Kernels(linears, attention)
+        return Kernels(False, False, card)
+    return CARDS.get(card, OtherCard).kernels(device)
 
 
 def _int8_kernels() -> Any:
-    """sparc3d.nn.int8_linear with Pixal3D's int8mm kernels installed (Hi3D's code, on the path once the engine
-    registered Hi3D), or None where Hi3D's code is not there."""
+    """sparc3d.nn.int8_linear (Hi3D's code, on the path once the engine registered Hi3D), or None where Hi3D's code
+    is not there."""
     try:
         from sparc3d.nn import int8_linear
     except ImportError:
         if "sparc3d" not in _checked:
             _checked["sparc3d"] = (False, "")
-            print("[D3D] the int8 kernels need Hi3D's code: Direct3D-V3 runs in fp16 with flash-attn", flush=True)
+            print("[D3D] the int8 kernels need Hi3D's code: Direct3D-V3 runs in fp16", flush=True)
         return None
-    if int8_linear.KERNELS is None:
-        from ..modules import int8mm
-        int8_linear.install(int8mm)
     return int8_linear
+
+
+def _int8_linears(device: torch.device) -> bool:
+    """Whether the linears run as int8 GEMMs (PIXAL3D_INT8 not off, the card runs int8mm), with the GEMMs the card
+    runs installed for the layers: int8mm itself where its GEMM is Triton's (sm_80 on), else OldCardGemms."""
+    from ..modules import int8, int8mm
+
+    if int8.policy() is None or not int8.available(device):
+        return False
+    gemms = int8mm if int8mm.gemm_path() == "triton" else OldCardGemms
+    if _int8_kernels().KERNELS is not gemms:
+        _int8_kernels().install(gemms)
+    return True
+
+
+class OldCardGemms(hi3d.OldCardGemms):
+    """int8mm's GEMM on a card before the RTX 30xx as sparc3d's int8 layers take it, checked at Direct3D-V3's widths."""
+
+    # (K, N) of the linears int8_layer names: the blocks' attention, MLP, modulation and skips, the decoder's attention
+    # and compaction
+    WIDTHS = ((1536, 1536), (1536, 6144), (6144, 1536), (1536, 9216), (3072, 1536), (4096, 1536), (1536, 4096))
+
+
+# ---- the card classes: each decides its kernels (`kernels`) and installs its attention (`install`) -----------------
+
+class Ampere:
+    """An RTX 30xx or later: sparc3d's int8 Q.K^T kernel (sm_80 on) and the linears on int8mm's Triton GEMM; the exact
+    path the checkpoint's flash-attn and fp16 linears."""
+
+    @staticmethod
+    def kernels(device: torch.device) -> Kernels:
+        from ..modules import sage
+
+        linears, attention = _int8_linears(device), False
+        if sage.from_env():
+            key = str(device)
+            if key not in _checked:
+                from sparc3d.nn.sparse.attention import int8_attention as kernel
+                _checked[key] = kernel.self_check(device)
+                if not _checked[key][0]:
+                    print(f"[D3D] int8 attention is off on this card: {_checked[key][1]}", flush=True)
+            attention = _checked[key][0]
+        return Kernels(linears, attention, "ampere")
+
+    @staticmethod
+    def install(device: torch.device, use: Kernels) -> None:
+        if use.attention:
+            int8_attention(device)
+
+
+class Turing:
+    """An RTX 20xx: no flash-attn kernels below sm_80 and no int8 Q.K^T of sparc3d's. The linears on int8mm's GEMM for
+    the card (pixal3d_kernels' tensor-core kernel: OldCardGemms), the attention SageAttention's Turing kernel with the
+    heads padded as Hi3D's (`old_card_attention`) where PIXAL3D_SAGE is on and the install's calibration ran the
+    kernel on this card; the exact path fp16 linears and PyTorch's SDPA in fp16."""
+
+    @staticmethod
+    def kernels(device: torch.device) -> Kernels:
+        from ..modules import sage
+
+        return Kernels(_int8_linears(device), sage.from_env() and sage.ready(device), "turing")
+
+    @staticmethod
+    def install(device: torch.device, use: Kernels) -> None:
+        if use.attention:
+            set_attention(old_card_attention, "SageAttention's kernel for the card, the heads padded 96 -> 128")
+        else:
+            set_attention(sdpa, "PyTorch's SDPA in fp16")
+
+
+class OtherCard:
+    """A card class without kernels of its own here: fp16 linears and PyTorch's SDPA, which every card runs."""
+
+    @staticmethod
+    def kernels(device: torch.device) -> Kernels:
+        return Kernels(False, False, card_class())
+
+    @staticmethod
+    def install(device: torch.device, use: Kernels) -> None:
+        set_attention(sdpa, "PyTorch's SDPA in fp16")
+
+
+CARDS = {"ampere": Ampere, "turing": Turing}
+
+
+def set_attention(attend: Any, words: str) -> None:
+    """Direct3D-V3's three attention seams (direct3d.models.attention_kernels, the whole process) through
+    `attend(q, k, v)`, the attention of one sequence (q [N, H, D], k and v [L, H, D], fp16 -> [N, H, D]): the
+    cross-attention's one sequence, and the windowed self-attention a window at a time."""
+    global _attention_words
+    from direct3d.models import attention_kernels
+
+    def cross(q, kv, cu_seqlens_q, cu_seqlens_kv, max_q, max_kv):
+        if len(cu_seqlens_q) != 2:
+            raise ValueError("Direct3D-V3's cross-attention is asked for one sequence at a time")
+        return attend(q, kv[:, 0], kv[:, 1])
+
+    def windows_varlen(qkv, cu_seqlens, max_len):
+        out = torch.empty_like(qkv[:, 0])
+        bounds = cu_seqlens.tolist()            # (a few windows a call: 8 regular, 27 shifted at the 1536 grid)
+        for start, stop in zip(bounds[:-1], bounds[1:]):
+            if stop > start:
+                out[start:stop] = attend(*qkv[start:stop].unbind(1))
+        return out
+
+    def windows(qkv):
+        return torch.stack([attend(*window.unbind(1)) for window in qkv])
+
+    attention_kernels.cross, attention_kernels.windows_varlen, attention_kernels.windows = cross, windows_varlen, windows
+    if words != _attention_words:
+        _attention_words = words
+        print(f"[D3D] Direct3D-V3's attention: {words}", flush=True)
+
+
+_attention_words = ""
+
+
+def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """One sequence's attention by PyTorch's SDPA (on an RTX 20xx its memory-efficient kernel in fp16)."""
+    out = F.scaled_dot_product_attention(q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None])
+    return out[0].transpose(0, 1)
+
+
+def old_card_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """One sequence's attention by SageAttention's kernel for a card before the RTX 30xx, its heads of 96 channels
+    padded to the kernel's 128 and q scaled as Hi3D's are (hi3d.old_card_attention); `sdpa` for a call that kernel
+    cannot take."""
+    out = hi3d.old_card_attention(q[None], k[None], v[None])
+    return sdpa(q, k, v) if out is None else out[0]
 
 
 def int8_layer(name: str, out_features: int, in_features: int) -> bool:
