@@ -22,12 +22,14 @@ The networks run in fp16 as the checkpoint's own pipeline runs them (its w8g32 w
 through the checkpoint's lean forward (direct3d/models/lean.py: the bits of LEAN_ROWS-token row blocks, the token table
 updated in place, the skips in page-locked RAM the store lends for the sampling). The attention kernels are
 direct3d/models/attention_kernels.py's, the linears plain nn.Linear: `on_card` is where a card without flash-attn's
-kernels or fp16 tensor cores gets other ones.
+kernels or fp16 tensor cores gets other ones, and where the 3D panel's "Faster 3D generation" (`faster`) puts the
+linears and the attention on int8 kernels - a result outside exact rounding, off unless asked.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -189,9 +191,108 @@ def picture_encoder(folder: Path, device: str) -> Any:
 
 def on_card(model: Any) -> Any:
     """The seam for the stages' linears and attention on this card: on an RTX 30xx or later the checkpoint's own
-    (fp16 nn.Linear, flash-attn through direct3d.models.attention_kernels), the model unchanged. An older card's
-    kernels go in here."""
+    (fp16 nn.Linear, flash-attn through direct3d.models.attention_kernels), the model unchanged; where `faster` asks,
+    int8 kernels (`int8_linears`, `int8_attention`). An older card's kernels go in here."""
+    if faster():
+        int8_linears(model)
+        int8_attention(next(model.parameters()).device)
     return model
+
+
+# =====================================================================================================================
+# Kernels outside exact rounding: only where the artist asks for them
+# =====================================================================================================================
+# The int8 kernels move a refine's mesh as another seed would, by less (judged in the Direct3D-V3 speed notes), so
+# they follow the 3D panel's "Faster 3D generation" (PIXAL3D_COARSE_EXACT off), on every card alike, and within it
+# Pixal3D's own vetoes: PIXAL3D_INT8 off keeps the linears fp16, PIXAL3D_SAGE off keeps flash-attn.
+
+INT8_SKIPS = ("attn2.to_k", "attn2.to_v")       # the context's keys and values: 9,221 rows, made once a block
+
+
+def faster() -> bool:
+    """Whether the artist asked for faster 3D generation outside exact rounding (PIXAL3D_COARSE_EXACT off)."""
+    return os.environ.get("PIXAL3D_COARSE_EXACT", "").strip().lower() in ("0", "off", "false", "no")
+
+
+def int8_linears(model: Any) -> int:
+    """The token-sized linears of the blocks and of the decoder's attention as int8 GEMMs with one scale per token
+    and output channel (sparc3d.nn.int8_linear on Pixal3D's int8mm kernels, the weights quantised from their fp16
+    form: 1.3 GB on the card instead of 2.4), where PIXAL3D_INT8 is not off and the card runs them. Returns how many
+    were converted."""
+    from ..modules import int8, int8mm
+
+    if int8.policy() is None or not int8.available(next(model.parameters()).device):
+        return 0
+    try:
+        from sparc3d.nn import int8_linear      # Hi3D's code (on the path once the engine registered Hi3D)
+    except ImportError:
+        print("[D3D] the int8 linears need Hi3D's code: Direct3D-V3's linears stay fp16", flush=True)
+        return 0
+    int8_linear.install(int8mm)
+    count = 0
+    for name, module in list(model.named_modules()):
+        if not name.startswith(("blocks.", "decoder.res_blocks.")):
+            continue
+        for child, layer in list(module.named_children()):
+            path = f"{name}.{child}"
+            if (isinstance(layer, torch.nn.Linear) and not path.endswith(INT8_SKIPS)
+                    and layer.in_features % 16 == 0 and layer.out_features % 16 == 0):
+                setattr(module, child, int8_linear.Int8Linear(layer, "rows"))
+                count += 1
+    torch.cuda.empty_cache()
+    print(f"[D3D] Direct3D-V3's {count} token-sized linears as int8 GEMMs ({int8mm.kernel_name()}; Faster 3D "
+          f"generation)", flush=True)
+    return count
+
+
+def int8_attention(device: torch.device) -> bool:
+    """Direct3D-V3's self- and cross-attention as int8 Q.K^T with fp16 P.V at its own head size, 96 (sparc3d's
+    kernel, sm_80 on) where PIXAL3D_SAGE is not off and the kernel passes its check; a window under the kernel's
+    least row count keeps flash-attn. Sets direct3d.models.attention_kernels' functions (the whole process)."""
+    from ..modules import sage
+
+    if not sage.from_env():
+        return False
+    from direct3d.models import attention_kernels
+    try:
+        from sparc3d.nn.sparse.attention import int8_attention as kernel
+    except ImportError:
+        print("[D3D] the int8 attention needs Hi3D's code: Direct3D-V3's attention stays flash-attn", flush=True)
+        return False
+
+    ok, why = kernel.self_check(device)
+    if not ok:
+        print(f"[D3D] int8 attention is off on this card: {why}", flush=True)
+        return False
+    flash = attention_kernels._flash
+
+    def fits(q):
+        return q.dtype == torch.float16 and q.shape[-1] == kernel.HEAD_DIM and len(q) >= kernel.MIN_TOKENS
+
+    def cross(q, kv, cu_seqlens_q, cu_seqlens_kv, max_q, max_kv):
+        if len(cu_seqlens_q) != 2 or not fits(q):
+            return flash().flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_kv, max_q, max_kv)
+        return kernel.attention(q, kv[:, 0], kv[:, 1])
+
+    def windows_varlen(qkv, cu_seqlens, max_len):
+        out = torch.empty_like(qkv[:, 0])
+        bounds = cu_seqlens.tolist()            # (a few windows a call: 8 regular, 27 shifted at the 1536 grid)
+        for start, stop in zip(bounds[:-1], bounds[1:]):
+            q, k, v = qkv[start:stop].unbind(1)
+            if fits(q):
+                out[start:stop] = kernel.attention(q, k, v)
+            else:
+                out[start:stop] = flash().flash_attn_func(q[None], k[None], v[None])[0]
+        return out
+
+    def windows(qkv):
+        b, n = qkv.shape[:2]
+        cu = torch.arange(0, (b + 1) * n, n, dtype=torch.int32, device=qkv.device)
+        return windows_varlen(qkv.flatten(0, 1), cu, n).unflatten(0, (b, n))
+
+    attention_kernels.cross, attention_kernels.windows_varlen, attention_kernels.windows = cross, windows_varlen, windows
+    print("[D3D] Direct3D-V3's attention as int8 Q.K^T, fp16 P.V at head size 96 (Faster 3D generation)", flush=True)
+    return True
 
 
 # =====================================================================================================================
