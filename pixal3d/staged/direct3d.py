@@ -153,7 +153,8 @@ def spent(part: str, prop: Any) -> tuple[str, ...]:
 
 def register(loader: Any, paths: Direct3DPaths) -> dict[int, dict]:
     """Tell the loader where Direct3D-V3's networks lie; their configs are read, no weights. Returns each stage's
-    config (the engine keeps them: engine.direct3d_stages)."""
+    config (the engine keeps them: engine.direct3d_stages), of the stages on disk: one not downloaded (the 512 stage,
+    which only a cascade reads) is left out, and a request that names it fails (`plan`)."""
     if str(paths.code) not in sys.path:
         sys.path.insert(0, str(paths.code))
     with open(paths.stages / "model_index.json", "r", encoding="utf-8") as handle:
@@ -161,11 +162,13 @@ def register(loader: Any, paths: Direct3DPaths) -> dict[int, dict]:
     configs = {}
     for stage in STAGES:
         folder = paths.stages / index[f"shape_transformers_{stage}"]
+        file = folder / "model.safetensors"
+        if not (folder / "config.json").is_file() or not file.is_file():
+            continue
         with open(folder / "config.json", "r", encoding="utf-8") as handle:
             configs[stage] = config = json.load(handle)
         if config["resolution"] != stage:
             raise ValueError(f"{folder} holds the {config['resolution']} stage, not the {stage} one")
-        file = folder / "model.safetensors"
         loader.register_builder(NETWORKS[stage], lambda device, config=config, file=file: stage_network(
             config, file, device), file)
     loader.register_builder(ENCODER, lambda device: picture_encoder(paths.encoder, device),
@@ -486,6 +489,9 @@ def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
         problem = stages_problem(named)
         if problem:
             raise _parts().PropFailed(f"Direct3D-V3: {problem}.", "input")
+        absent = [stage for stage in named if stage not in configs]
+        if absent:
+            raise _parts().PropFailed(f"Direct3D-V3's {absent[0]} stage is not on this PC.", "missing_file")
         return (named, *tokens(vertices, faces, named[0], configs[named[0]]))
     for stage in (STAGES[-1], FALLBACK):
         found = tokens(vertices, faces, stage, configs[stage])
