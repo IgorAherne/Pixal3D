@@ -29,6 +29,7 @@ CARDS): a card without flash-attn's or the int8 Q.K^T kernel's (an RTX 20xx, a G
 from __future__ import annotations
 
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,6 +80,9 @@ INT8_ATTENTION_KIB_PER_TOKEN = 2.0          # ... more where the attention is in
 MESH_BASE_MIB = 400                         # without the weights
 MESH_KIB_PER_TOKEN = 32.0
 STAGE_WEIGHTS_MIB = 2_381                   # a stage's network in fp16
+STAGE_LOAD_RAM_MIB = 900                    # what loading a stage's network leaves in the process's RAM (the pieces
+#                                             read through the CPU stay in its heap: 814 MiB measured on an RTX 2060
+#                                             SUPER under Linux), which pinned_room then no longer lends
 INT8_WEIGHTS_SAVED_MIB = 700                # ... less with its linears as int8 GEMMs (allocated: 827 MiB less)
 PASCAL_SAGE_KIB_PER_TOKEN = 1.7             # ... more on a GTX 10xx's SageAttention (the heads padded 96 -> 128)
 FP32_GEMMS_MIB = 250                        # ... more on a GTX 10xx whose linears are not int8 (fp32_linear's slabs
@@ -660,15 +664,37 @@ def beside(ctx: Any, tokens: int) -> bool:
     return cap is None or mesh_mib(tokens) + weights_mib(kernels(ctx.device)) <= cap
 
 
-def shortfall(ctx: Any, tokens: int, config: dict) -> str | None:
-    """What a stage of `tokens` tokens is foreseen to lack, in words, or None where it fits: room on the card
-    (card_mib); in RAM, its forward's page-locked bytes within what the store can lend."""
+@dataclass(frozen=True)
+class Lack:
+    """What a stage is foreseen to lack: "card" (video memory) or "ram" (the forward's page-locked RAM), in MiB."""
+    by: str
+    needed_mib: float
+    free_mib: float
+
+    @property
+    def what(self) -> str:
+        return "video memory" if self.by == "card" else "RAM"
+
+    def words(self) -> str:
+        """"6.0 GB of RAM and 5.9 GB was free": the need rounded up, the room down, so that they never read alike."""
+        need, free = math.ceil(self.needed_mib / 102.4) / 10, math.floor(self.free_mib / 102.4) / 10
+        return f"{need:.1f} GB of {self.what} and {free:.1f} GB was free"
+
+
+def shortfall(ctx: Any, tokens: int, config: dict, stage: int | None = None) -> Lack | None:
+    """What a stage of `tokens` tokens is foreseen to lack, or None where it fits: room on the card (card_mib); in
+    RAM, its forward's page-locked bytes within what the store can lend - less, where the stage's network is still to
+    load (`stage` named and not loaded: the plan), what its load leaves in the process (STAGE_LOAD_RAM_MIB), so that
+    the plan and the stage's own judgement at its start see the same room."""
     cap, needed = card_mib(ctx), stage_mib(tokens, kernels(ctx.device))
     if cap is not None and needed > cap:
-        return f"{needed:,.0f} MiB of video memory, {cap:,.0f} MiB free"
-    needed, room = host_bytes(config, tokens), ctx.store.pinned_room()
+        return Lack("card", needed, cap)
+    room = ctx.store.pinned_room()
+    if stage is not None and NETWORKS[stage] not in ctx.loader.loaded():
+        room -= STAGE_LOAD_RAM_MIB * MIB
+    needed = host_bytes(config, tokens)
     if needed > room:
-        return f"{needed / MIB:,.0f} MiB of RAM, {room / MIB:,.0f} MiB free"
+        return Lack("ram", needed / MIB, max(room, 0) / MIB)
     return None
 
 
@@ -754,11 +780,19 @@ def _given(ctx: Any, prop: Any) -> tuple[torch.Tensor, torch.Tensor]:
             given["faces"].to(device=ctx.device, dtype=torch.int32))
 
 
-def too_large(stage: int, count: int, lacks: str) -> str:
+def too_large(stage: int, count: int, lack: Lack) -> str:
     """The words of a prop that no stage fits: below the 1024 stage a refinement rewrites the shape instead of
     sharpening it, and a mesh shrunk into fewer tokens comes out softer than the 1024 stage, so none is made."""
-    return (f"This shape is too large to refine with Direct3D-V3 on this PC: its {count:,} tokens at {stage} need "
-            f"{lacks}. Hi3D can refine it.")
+    return (f"This shape is too large to refine with Direct3D-V3 on this PC: its {count:,} tokens at {stage} "
+            f"needed {lack.words()}. Hi3D can refine it.")
+
+
+def gave_way_words(stage: int, lack: Lack | None) -> str:
+    """Why a stage was given up, for the artist (the launcher's warning shows them): what it needed and what was
+    free, or that it ran out of video memory as it ran."""
+    if lack is None:
+        return f"Direct3D-V3's {stage} level ran out of video memory: close other programs and refine again."
+    return f"Direct3D-V3's {stage} level needed {lack.words()}: close other programs and refine again."
 
 
 def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
@@ -778,7 +812,7 @@ def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
         return (named, *tokens(vertices, faces, named[0], configs[named[0]]))
     for stage in (STAGES[-1], FALLBACK):
         found = tokens(vertices, faces, stage, configs[stage])
-        lacks = shortfall(ctx, found[0].shape[0], configs[stage])
+        lacks = shortfall(ctx, found[0].shape[0], configs[stage], stage)
         if lacks is None:
             return ((stage,), *found)
         count = found[0].shape[0]
@@ -840,15 +874,20 @@ def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: t
                      np.ascontiguousarray(faces.long().cpu().numpy()), FACE_TARGET, from_back(prop.req), held)
 
 
-def _note_retreat(ctx: Any, prop: Any, stage: int, kept: int | None) -> None:
-    """The prop's notes say that its `stage` was given up for the memory, and which stage's mesh it has: `kept`, or
-    the fallback's (None: d3d_r1024 makes it)."""
+def _note_retreat(ctx: Any, prop: Any, stage: int, kept: int | None, lack: Lack | None) -> None:
+    """The prop's notes say that its `stage` was given up for the memory, why (`lack`: what was short, needed and
+    free; None: it ran out of video memory as it ran) and which stage's mesh it has: `kept`, or the fallback's (None:
+    d3d_r1024 makes it). One log line says the same."""
     store = ctx.store
     notes = store.get_small(prop.id, "notes")
     noted = dict(notes.get("direct3d") or {})
-    noted.update(retreat={"from": stage, "to": kept or FALLBACK, "by": "card"},
-                 stages=[s for s in noted.get("stages", []) if s < stage] or [FALLBACK])
+    to, why = kept or FALLBACK, gave_way_words(stage, lack)
+    retreat = {"from": stage, "to": to, "by": lack.by if lack else "card", "why": why}
+    if lack is not None:
+        retreat.update(needed_mib=round(lack.needed_mib), free_mib=round(lack.free_mib))
+    noted.update(retreat=retreat, stages=[s for s in noted.get("stages", []) if s < stage] or [FALLBACK])
     store.put_small(prop.id, "notes", {**notes, "direct3d": noted})
+    print(f"[D3D] {prop.id}: {why} The {to} level is made instead.", flush=True)
 
 
 def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
@@ -865,8 +904,9 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
     if index == 0:
         stored = store.get_small(prop.id, "d3d_coords")
         coords, center, factor = (stored[key].to(device) for key in ("coords", "center", "factor"))
-        if gives_up or (stage == STAGES[-1] and not stage_fits(ctx, coords.shape[0], config)):
-            _note_retreat(ctx, prop, stage, None)
+        lack = shortfall(ctx, coords.shape[0], config) if stage == STAGES[-1] else None
+        if gives_up or lack is not None:
+            _note_retreat(ctx, prop, stage, None, lack)
             prop.retreated = True
             return
         generator.manual_seed(int(prop.req.seed))
@@ -874,9 +914,10 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
         before = {key: value.to(device) for key, value in
                   store.get_large(prop.id, mesh_key(stages[index - 1])).items()}
         coords, c, f = tokens(before["vertices"], before["faces"], stage, config)
-        if gives_up or not stage_fits(ctx, coords.shape[0], config):
+        lack = shortfall(ctx, coords.shape[0], config)
+        if gives_up or lack is not None:
             _hand_over(ctx, prop, stages[index - 1], **before)
-            _note_retreat(ctx, prop, stage, stages[index - 1])
+            _note_retreat(ctx, prop, stage, stages[index - 1], lack)
             prop.retreated = True
             return
         center, factor = before["center"] + c / before["factor"], before["factor"] * f
