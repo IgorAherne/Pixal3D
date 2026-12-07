@@ -76,7 +76,13 @@ PRODUCES = {"d3d_cond": ("d3d_cond",)}
 # 128 channels, v scaled, the output, the kernel's int8 copies): the four props' int8 peaks fit 2,036 MiB + 16.7 KiB a
 # token + 19.9 KiB a token of the largest window to 3 MiB (Boy, mech, Ork, Knight, whose middle shifted window holds
 # 69 % of its tokens): TURING_WINDOW_KIB_PER_TOKEN keeps the rule above that even for a prop whose tokens all sit in
-# one window. sparc3d's int8 kernel (sm_80 on) copies q and k as int8 alone, counted per token. A class's
+# one window. On a GTX 10xx (the Pascal class, under the 8 GB cap) the 1536 stage's int8 + SageAttention peaks of
+# four props fit 2,214 MiB + 25.1 KiB a token + 7.4 KiB a token of the largest window to 26 MiB (Boy, mech, Ork, a
+# Knight whose largest window holds 67 % of its 119 k tokens: 3,780 / 5,084 / 5,828 / 5,710 MiB; the Tree's 1024
+# stage reserved 6,036, under the rule too): PASCAL_WINDOW_KIB_PER_TOKEN is the part of that window term its
+# per-token figure does not already cover, so the rule stays above the fit even for a prop whose tokens all sit in
+# one window. sparc3d's int8 kernel
+# (sm_80 on) copies q and k as int8 alone, counted per token. A class's
 # own figures are its CardClass attributes. The surface does not gate a stage (_surface never loses a finished
 # sampling); mesh_mib only says whether it is made beside the network. The RAM is the forward's page-locked skips
 # (host_bytes), which the store lends where the PC can spare them (pinned_room).
@@ -93,6 +99,7 @@ STAGE_LOAD_RAM_MIB = 900                    # what loading a stage's network lea
 #                                             SUPER under Linux), which pinned_room then no longer lends
 INT8_WEIGHTS_SAVED_MIB = 700                # ... less with its linears as int8 GEMMs (allocated: 827 MiB less)
 PASCAL_SAGE_KIB_PER_TOKEN = 1.7             # ... more on a GTX 10xx's SageAttention (the heads padded 96 -> 128)
+PASCAL_WINDOW_KIB_PER_TOKEN = 3.3           # a GTX 10xx's SageAttention, per token of the largest window (above)
 FP32_GEMMS_MIB = 250                        # ... more on a GTX 10xx whose linears are not int8 (fp32_linear's slabs
 #                                             and weight casts; the exact Boy at 55 k reserved 4,586 against 4,528)
 
@@ -393,6 +400,7 @@ class Pascal(CardClass):
     same way (`encoder`)."""
 
     ATTENTION_KIB_PER_TOKEN = INT8_ATTENTION_KIB_PER_TOKEN + PASCAL_SAGE_KIB_PER_TOKEN
+    WINDOW_KIB_PER_TOKEN = PASCAL_WINDOW_KIB_PER_TOKEN
     FP32_SLABS_MIB = FP32_GEMMS_MIB
 
     @staticmethod
