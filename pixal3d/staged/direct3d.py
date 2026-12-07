@@ -380,15 +380,15 @@ def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Te
     config = ctx.engine.direct3d_stages[stage]
     context = ctx.take(prop, "d3d_cond")[f"c{config['image_size']}"]
     denoiser = _parts()._network(ctx, NETWORKS[stage])
-    nbytes = host_bytes(config, coords.shape[0])
     denoiser.lean_rows = TIGHT_LEAN_ROWS if mode != "normal" else LEAN_ROWS
-    denoiser.host_buffer = ctx.store.lend_pinned(nbytes)
+    host = denoiser.host_buffer = ctx.store.lend_pinned(host_bytes(config, coords.shape[0]))
     try:
         with torch.inference_mode():
             sdf = sample(denoiser, coords, context, generator, stage, config, _parts()._steps(ctx, prop, part, mode))
     finally:
         denoiser.lean_rows, denoiser.host_buffer = LEAN_ROWS, None
-        ctx.store.give_back(nbytes)
+        ctx.store.give_back(host)
+        del host
     del context, denoiser
     ctx.check()
     if not beside(ctx, coords.shape[0]):

@@ -41,6 +41,7 @@ import collections
 import ctypes
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import threading
@@ -404,7 +405,8 @@ class PropStore:
         self._pinned_bytes = 0
 
     def stats(self) -> dict:
-        """Bytes in the RAM cache, page-locked (the slots; lent to a part), on disk and uploaded ahead; counts of spills, uploads and warnings.
+        """Bytes in the RAM cache, page-locked (the slots; lent to a part), on disk and uploaded ahead; counts of
+        spills, uploads and warnings.
         `disk_bytes` is advisory: a spill whose item was discarded while it was being written is not counted,
         although its file is there until the helper thread has deleted it."""
         return {"ram_bytes": self._ram_bytes, "ram_limit": self._ram_limit, "peak_ram_bytes": self._peak_ram_bytes,
@@ -584,28 +586,43 @@ class PropStore:
         return max(0, min(ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process))
 
     def lend_pinned(self, nbytes: int) -> torch.Tensor:
-        """A page-locked uint8 buffer of `nbytes` for a part's own use while it runs (give_back returns it), in
-        stats()["lent_bytes"]. torch.OutOfMemoryError where pinned_room() is smaller or Windows will not lock that
-        much: the part's ladder takes it as its memory running out."""
+        """A page-locked uint8 buffer of exactly `nbytes` for a part's own use while it runs, until give_back(buffer)
+        (stats()["lent_bytes"]). Its pages are an anonymous memory map, locked as they are (cudaHostRegister): not a
+        block of PyTorch's page-locked cache, which rounds a request up to a power of two (7.7 GB asked would lock
+        8 GiB) and keeps what is freed, nor heap memory, which the C runtime keeps once freed; the map goes back to
+        the system with the last reference to the buffer. torch.OutOfMemoryError, in words, where pinned_room() is
+        smaller or the driver does not lock them: the part's ladder takes it as its memory running out."""
         room = self.pinned_room()
         if nbytes > room:
             raise torch.OutOfMemoryError(f"out of memory: {nbytes / MIB:,.0f} MiB of page-locked RAM asked for, the "
                                          f"PC can spare {room / MIB:,.0f} MiB now")
         try:
-            buffer = torch.empty(nbytes, dtype=torch.uint8, pin_memory=self._cuda)
-        except RuntimeError as error:
-            raise torch.OutOfMemoryError(f"out of memory: Windows did not lock {nbytes / MIB:,.0f} MiB of RAM "
-                                         f"({error})") from None
+            buffer = torch.frombuffer(mmap.mmap(-1, nbytes), dtype=torch.uint8)
+        except (OSError, ValueError) as error:
+            raise torch.OutOfMemoryError(f"out of memory: {nbytes / MIB:,.0f} MiB of RAM not given ({error})") from None
+        if self._cuda:
+            runtime = torch.cuda.cudart()
+            code = runtime.cudaHostRegister(buffer.data_ptr(), nbytes, 0)
+            failure = runtime.cudaGetErrorString(code) if int(code) else _pending_error(self._device)
+            if failure is not None:
+                if not int(code):
+                    runtime.cudaHostUnregister(buffer.data_ptr())
+                del buffer
+                raise torch.OutOfMemoryError(f"out of memory: the driver did not lock {nbytes / MIB:,.0f} MiB of RAM "
+                                             f"({failure})")
         self._lent_bytes += nbytes
         return buffer
 
-    def give_back(self, nbytes: int) -> None:
-        """The buffer of `nbytes` lend_pinned lent, which the caller holds no reference to any more: its pages go
-        back to Windows at once (PyTorch would keep them for later), once the copies queued from it have run."""
-        self._lent_bytes -= nbytes
+    def give_back(self, buffer: torch.Tensor) -> None:
+        """A buffer lend_pinned lent, once the copies queued from it have run: its pages are unlocked now and go back
+        to Windows with the caller's last reference to it."""
+        self._lent_bytes -= buffer.numel()
         if self._cuda:
             torch.cuda.current_stream(self._card).synchronize()
-            torch._C._host_emptyCache()
+            runtime = torch.cuda.cudart()
+            code = runtime.cudaHostUnregister(buffer.data_ptr())
+            if int(code):
+                self._warn("unlock", f"a page-locked loan was not unlocked ({runtime.cudaGetErrorString(code)})")
 
     # =================================================================================================================
     # GPU thread: items
@@ -1251,6 +1268,19 @@ class PropStore:
                 problem = (f"{path} could not be deleted after {len(DELETE_WAITS) + 1} tries: "
                            f"{error.strerror or type(error).__name__}")
         return problem
+
+
+def _pending_error(device: torch.device) -> str | None:
+    """The words of an error CUDA holds back for the next call, or None. Locking much RAM can report success and
+    leave its failure (out of memory, resource already mapped) to the next kernel, wherever that runs: a tiny one
+    here takes it, and CUDA is clean again for the caller."""
+    try:
+        torch.cuda.synchronize(device)
+        torch.zeros(1, device=device).add_(1)
+        torch.cuda.synchronize(device)
+    except RuntimeError as error:
+        return str(error).splitlines()[0]
+    return None
 
 
 def _small_size(value: Any) -> int:
