@@ -208,11 +208,12 @@ class OtherCard(CardClass):
 class Pascal(CardClass):
     """A GTX 10xx (sm_61), which computes fp16 at a sixty-fourth of its fp32 rate: the token-sized linears on int8mm's
     GEMM for the card (pixal3d_kernels' dp4a kernel: OldCardGemms), every other GEMM in fp32 with its weights kept
-    fp16 (`fp32_gemms`: a forward ~10 % shorter than through cuBLAS's fp16 GEMMs); the attention SageAttention's Pascal
-    kernel with the heads padded as Hi3D's (`old_card_attention`) where PIXAL3D_SAGE is on and the install's
-    calibration ran it here, PyTorch's SDPA in fp32 otherwise (`fp32_attention`: with its fp16 SDPA a forward took ~13
-    times as long). The exact path (PIXAL3D_INT8=off PIXAL3D_SAGE=off): every GEMM and the attention in fp32. The activations
-    stay fp16. DINOv3 the same way (`encoder`)."""
+    fp16 (`fp32_gemms`: on the exact path a forward 8-12 % shorter than through cuBLAS's fp16 GEMMs, beside the int8
+    linears the same seconds); the attention SageAttention's Pascal kernel with the heads padded as Hi3D's
+    (`old_card_attention`) where PIXAL3D_SAGE is on and the install's calibration ran it here, PyTorch's SDPA in fp32
+    otherwise (`fp32_attention`: with its fp16 SDPA a forward took ~13 times as long). The exact path
+    (PIXAL3D_INT8=off PIXAL3D_SAGE=off): every GEMM and the attention in fp32. The activations stay fp16. DINOv3 the
+    same way (`encoder`)."""
 
     @staticmethod
     def kernels(device: torch.device) -> Kernels:
