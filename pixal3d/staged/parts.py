@@ -999,8 +999,10 @@ def textured(prop: PropState) -> bool:
 
 
 # What a refiner's prop makes for its texture alone (its shape is the refiner's mesh): the mesh's shape latent and
-# the texture's conditioning. A prop without its texture skips them.
+# the texture's conditioning; and where its shape is given (`refining`), the picture's camera and DINOv3 features,
+# which only the texture's conditioning reads then. A prop without its texture skips them.
 TEXTURE_ALONE = ("mesh_encode", "cond_hr")
+PICTURE_FOR_TEXTURE = ("camera", "features")
 
 
 def refining(prop: PropState) -> bool:
@@ -1028,6 +1030,8 @@ def applies(part: str, prop: PropState) -> bool:
     if part == "tex":
         return textured(prop)
     if part in TEXTURE_ALONE and refine.makes_mesh(prop.req) and not textured(prop):
+        return False
+    if part in PICTURE_FOR_TEXTURE and refining(prop) and not textured(prop):
         return False
     if part == "ss":
         return not refining(prop)       # (the shape is given: no sparse structure is sampled)
@@ -1061,8 +1065,10 @@ def discards(part: str, prop: PropState) -> tuple[str, ...]:
     if part == "finish" and refine.makes_mesh(prop.req):    # the hook holds the mesh it was handed
         if textured(prop):
             return keys + (refine.MESH, refine.SUBS)
-        # (what the parts it skipped would have let go of)
-        return keys + (refine.MESH, *(key for skipped in TEXTURE_ALONE for key in discards(skipped, prop)))
+        # (what the parts it skipped would have let go of, but what the skipped parts never made)
+        never = {key for skipped in PICTURE_FOR_TEXTURE if not applies(skipped, prop) for key in produces(skipped)}
+        return keys + (refine.MESH, *(key for skipped in TEXTURE_ALONE for key in discards(skipped, prop)
+                                      if key not in never))
     return keys
 
 
