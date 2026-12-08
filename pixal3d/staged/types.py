@@ -87,6 +87,8 @@ class DecodedMesh:
     attr_layout: dict               # {"base_color": slice(0, 3), "metallic": ..., "roughness": ..., "alpha": ...}
     closed: bool                    # one closed surface (a refiner's mesh: refine.CLOSED), which the caller's GLB
     #                                 step simplifies; False: Pixal3D's decoded surface, double-walled where thin
+    cube_scale: float = 1.0         # the scale that fitted a refiner's mesh into the cube (refine.into_cube): the
+    #                                 caller's GLB step divides the positions by it after the bake
 
 
 @dataclass

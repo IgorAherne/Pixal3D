@@ -3,13 +3,16 @@ whose shape is a mesh one of them makes: the given shape in, the refined mesh ha
 
     given_mesh     the shape a refining request starts from (parts.cutout puts it: Prepared.mesh, the engine's frame)
     refined_mesh   the refiner's last mesh: back in the given shape's frame (and turned back where the picture showed
-                   its back: half_turn), reduced to the refiner's face target, fitted into the cube (`hand_over`)
+                   its back: half_turn), reduced to the refiner's face target, fitted into the cube with the fit's
+                   scale beside it (`hand_over`, `into_cube`)
     mesh_encode    the part: the mesh into TRELLIS.2's shape latent (the encoder paired with the shape decoder Pixal3D
                    ships, downloaded with Hi3D): the texture flow's input and tokens, and the texture decoder's guide
                    tables from the mesh's own voxels (mesh_subs); then cond_hr, tex and finish as for a Pixal3D prop
 
 A refiner's mesh is one closed surface (Hi3D's extraction and Direct3D-V3's marching cubes close their holes):
-DecodedMesh.closed says so to the caller, whose GLB step then simplifies it instead of remeshing it (CLOSED).
+DecodedMesh.closed says so to the caller, whose GLB step then simplifies it instead of remeshing it (CLOSED). The
+mesh is handed over fitted into the cube for the texture's sake, and DecodedMesh.cube_scale tells the caller's GLB step
+how to take it back out (into_cube).
 """
 
 from __future__ import annotations
@@ -50,7 +53,8 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, targ
           + f" ({time.perf_counter() - began:.1f} s)", flush=True)
     # a large item: the mesh (tens of MB) may go to the work folder while the prop waits for its texture
     ctx.store.put_device(prop.id, MESH, {"vertices": torch.from_numpy(vertices.astype(np.float32)),
-                                         "faces": torch.from_numpy(faces.astype(np.int32))})
+                                         "faces": torch.from_numpy(faces.astype(np.int32)),
+                                         "cube_scale": torch.tensor([scale], dtype=torch.float32)})
     if _parts().textured(prop):         # (the dual grid is the texture's)
         _grid_ahead(ctx.store, prop, _resolution_ahead(ctx, prop, vertices, faces, holding_mib))
 
@@ -69,12 +73,16 @@ def half_turn(vertices: np.ndarray) -> np.ndarray:
 
 def into_cube(vertices: np.ndarray) -> tuple[np.ndarray, float]:
     """The mesh scaled about the cube's centre into Pixal3D's frame [-0.5, 0.5]^3 when a pass carried it past a
-    face (the refiner may push the surface a voxel past the coarse one: a crate's face by 3 %): one uniform scale,
-    so that nothing downstream clamps it flat. (The vertices, the scale: 1.0 when none was needed.)"""
+    face (the refiner may push the surface a voxel past the coarse one: a crate's face by 3 %, and a given shape
+    that fills the cube lies a little past it already): one uniform scale, so that the texture's grids and the shape
+    encoder, which work in that frame, clamp nothing flat. The fit is the engine's alone: the prop's DecodedMesh
+    carries the scale (`cube_scale`), and the caller's GLB step divides the positions by it once the texture is
+    baked, so the model keeps the size and place it was made or given at. (The vertices, the scale: 1.0 when none was
+    needed.)"""
     span = float(np.abs(vertices).max()) if len(vertices) else 0.0
     if span <= CUBE_FIT:
         return vertices, 1.0
-    scale = CUBE_FIT / span
+    scale = float(np.float32(CUBE_FIT / span))      # as the store and a checkpoint keep it (float32)
     return vertices * scale, scale
 
 

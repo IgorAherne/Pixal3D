@@ -1500,6 +1500,7 @@ def tex(ctx: PartContext, prop: PropState, mode: str) -> None:
         if refine.makes_mesh(request):
             mesh = store.get_large(prop.id, refine.MESH)
             tensors.update({"mesh_vertices": mesh["vertices"], "mesh_faces": mesh["faces"],
+                            "mesh_cube_scale": mesh["cube_scale"],
                             "voxels": stored["voxels"], **{f"mesh_{key}": sub for key, sub in
                                                            store.get_small(prop.id, refine.SUBS).items()}})
         elif stored.get("voxels") is not None:
@@ -1694,7 +1695,7 @@ def _finish_mesh(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
         mesh = store.get_large(prop.id, refine.MESH)
         decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=None, attrs=None,
                               resolution=int(prop.req.resolution), attr_layout=ctx.args(prop).pbr_attr_layout,
-                              closed=geometry(prop) in refine.CLOSED)
+                              closed=geometry(prop) in refine.CLOSED, cube_scale=float(mesh["cube_scale"]))
         loader.trim()
         return _hand_over(ctx, prop, decoded, notes, capped)
     stored = store.get_small(prop.id, "coords_hr")
@@ -1721,7 +1722,7 @@ def _finish_mesh(ctx: PartContext, prop: PropState, mode: str) -> "FinishSteps |
     mesh = store.get_large(prop.id, refine.MESH)
     decoded = DecodedMesh(vertices=mesh["vertices"], faces=mesh["faces"], coords=tex_coords, attrs=attrs,
                           resolution=resolution, attr_layout=ctx.args(prop).pbr_attr_layout,
-                          closed=geometry(prop) in refine.CLOSED)
+                          closed=geometry(prop) in refine.CLOSED, cube_scale=float(mesh["cube_scale"]))
     del tex_coords, attrs
     ctx.emit(Event("step", "finish", prop.id, 3, 3))
     loader.trim()

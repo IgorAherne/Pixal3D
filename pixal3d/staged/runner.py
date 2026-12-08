@@ -333,7 +333,8 @@ class StagedRunner:
             coords, res = tensors["coords"], tensors["res"]
             shape_slat, tex_slat = tensors["shape_slat"], tensors["tex_slat"]
             if refined:
-                mesh = {"vertices": tensors["mesh_vertices"], "faces": tensors["mesh_faces"]}
+                mesh = {"vertices": tensors["mesh_vertices"], "faces": tensors["mesh_faces"],
+                        "cube_scale": tensors["mesh_cube_scale"]}
                 stored = {"coords": coords, "res": res, "voxels": tensors["voxels"]}
         except KeyError:
             return False
