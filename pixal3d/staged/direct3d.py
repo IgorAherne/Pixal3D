@@ -226,15 +226,17 @@ def condition(encoder: Any, picture: Any, sizes: list[int]) -> dict[str, torch.T
 
 
 def sample(denoiser: Any, coords: torch.Tensor, context: torch.Tensor, generator: torch.Generator, stage: int,
-           config: dict, tick: Any) -> torch.Tensor:
+           config: dict, tick: Any, *, exact: bool) -> torch.Tensor:
     """The stage's signed distances on its tokens [N, patch^3] (the x0 sampler, the checkpoint's steps and guidance);
-    `tick(step, steps)` after every step."""
+    `tick(step, steps)` after every step. Off the exact path (`exact`: the checkpoint's own arithmetic, kept bit for
+    bit) a step outside the guidance interval, where the guidance scale is 1, skips the unconditional forward, which
+    only adds rounding there (3 of the 15 steps)."""
     from direct3d.schedulers import sample_x0
 
     with torch.autocast("cuda", dtype=cards.DTYPE):
         return sample_x0(denoiser, coords.int(), context, generator, patch_size=config["denoiser"]["patch_size"],
                          resolution=stage, on_sampling_step=lambda _stage, done, total: tick(done, total),
-                         **config["sampling"])
+                         unguided_forward=exact, **config["sampling"])
 
 
 def extract(sdf: torch.Tensor, coords: torch.Tensor, stage: int, config: dict, tables: str | None = None
@@ -357,7 +359,8 @@ def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Te
     host = denoiser.host_buffer = ctx.store.lend_pinned(memory.host_bytes(config, coords.shape[0]))
     try:
         with torch.inference_mode():
-            sdf = sample(denoiser, coords, context, generator, stage, config, _parts()._steps(ctx, prop, part, mode))
+            sdf = sample(denoiser, coords, context, generator, stage, config, _parts()._steps(ctx, prop, part, mode),
+                         exact=cards.kernels(ctx.device).exact)
     finally:
         denoiser.lean_rows, denoiser.host_buffer = LEAN_ROWS, None
         ctx.store.give_back(host)

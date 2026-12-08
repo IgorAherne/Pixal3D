@@ -30,6 +30,11 @@ class Kernels:
     attention: bool         # the self- and cross-attention as int8 Q.K^T (the card class's kernel)
     card: str = "ampere"    # the card's class (`card_class`), whose kernels these are (CARDS)
 
+    @property
+    def exact(self) -> bool:
+        """Both int8 halves off: the checkpoint's own arithmetic, kept bit for bit."""
+        return not (self.linears or self.attention)
+
 
 _checked: dict[str, tuple[bool, str]] = {}       # the int8 attention's check per card, once a process
 
