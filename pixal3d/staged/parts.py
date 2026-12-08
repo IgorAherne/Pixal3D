@@ -44,7 +44,7 @@ from ..modules import exact, precision
 from ..modules.sparse import SparseTensor
 from . import direct3d, hi3d, refine
 from .runner import PartContext, PropState
-from .types import PARTS, DecodedMesh, Event, FinishSteps, PropFailed
+from .types import GEOMETRIES, PARTS, DecodedMesh, Event, FinishSteps, PropFailed
 
 # MiB outside PyTorch's allocator while a part runs (cuBLAS / cuDNN handles, flash_attn, natten, flex_gemm work
 # areas; for "finish" its decode phase, which adds cumesh's fill_holes). The loader's cap leaves this much free.
@@ -1007,6 +1007,21 @@ def refining(prop: PropState) -> bool:
     """Whether the prop's shape exists and a refiner only refines it: a Hi3D prop with refine_passes, a Direct3D-V3
     prop always."""
     return geometry(prop) == "direct3d" or (geometry(prop) == "hi3d" and hi3d.refining(prop.req) > 0)
+
+
+def refusal(ctx: PartContext, prop: PropState) -> tuple[str, str] | None:
+    """Why the prop cannot be made with the networks this engine found, before any of its parts runs: (failure kind,
+    words), or None."""
+    kind = geometry(prop)
+    if prop.kind == "mv" and not ctx.engine.multiview:
+        return "mv_missing", "The multi-view networks are not installed."
+    if kind not in GEOMETRIES:
+        return "input", f"The geometry {kind!r} is none of {', '.join(GEOMETRIES)}."
+    if kind == "hi3d" and ctx.engine.hi3d_scheduler is None:
+        return "missing_file", "Hi3D's networks are not installed."
+    if kind == "direct3d":
+        return direct3d.refusal(prop.req, ctx.engine.direct3d_stages)
+    return None
 
 
 def applies(part: str, prop: PropState) -> bool:

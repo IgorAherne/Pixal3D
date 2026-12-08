@@ -59,8 +59,8 @@ class PropRequest:
     #                                 back before anything else reads it (refine.hand_over)
     refine_stages: tuple = ()       # a Direct3D-V3 prop (which always refines the shape hooks.prepare gives): its
     #                                 stages, each named by its grid (512 | 1024 | 1536, rising: the first refines the
-    #                                 given shape, each later one the mesh of the one before); empty: the highest
-    #                                 stage alone that this card fits (direct3d.plan)
+    #                                 given shape, each later one the mesh of the one before; a stage that does not
+    #                                 fit gives way: direct3d.way_back)
 
 
 @dataclass

@@ -36,7 +36,7 @@ from typing import Any, Callable
 import torch
 
 from . import refine
-from .types import GEOMETRIES, PARTS, BatchBroken, Cancelled, Event, FinishSteps, PropFailed, PropRequest
+from .types import PARTS, BatchBroken, Cancelled, Event, FinishSteps, PropFailed, PropRequest
 
 MODES = ("normal", "tight", "uncapped")
 KINDS = ("mv", "sv")                # the order inside every part: multi-view props first
@@ -129,7 +129,7 @@ class PropState:
     seconds: float = 0.0            # GPU-thread seconds of its own prop-parts
     resolution: int = 0             # the resolution used, known after "finish"
     stages: tuple = ()              # a Direct3D-V3 prop's stages, as d3d_cond planned them (direct3d.plan)
-    retreated: bool = False         # ... and its last stage was given up for the card's memory (direct3d.retreat)
+    retreated: bool = False         # ... and a stage of them gave way for the memory (direct3d.way_back)
     result: dict | None = None      # what hooks.finish returned
     error: dict | None = None       # {"kind", "detail"}
 
@@ -313,17 +313,9 @@ class StagedRunner:
             else:
                 store.put_small(prop.id, "notes", {})
         for prop in self.props:
-            if prop.resumed:            # its finish needs the texture decoder alone
-                continue
-            geometry = getattr(prop.req, "geometry", "pixal3d")
-            if prop.kind == "mv" and not ctx.engine.multiview:
-                self._fail(prop, "", ("mv_missing", "The multi-view networks are not installed.", ""))
-            elif geometry not in GEOMETRIES:
-                self._fail(prop, "", ("input", f"The geometry {geometry!r} is none of {', '.join(GEOMETRIES)}.", ""))
-            elif geometry == "hi3d" and getattr(ctx.engine, "hi3d_scheduler", None) is None:
-                self._fail(prop, "", ("missing_file", "Hi3D's networks are not installed.", ""))
-            elif geometry == "direct3d" and getattr(ctx.engine, "direct3d_stages", None) is None:
-                self._fail(prop, "", ("missing_file", "Direct3D-V3's networks are not installed.", ""))
+            refused = None if prop.resumed else self.plan.refusal(ctx, prop)     # (a resumed prop: its finish alone)
+            if refused is not None:
+                self._fail(prop, "", (*refused, ""))
 
         order = [prop for kind in KINDS for prop in self.props if prop.kind == kind]
         fresh = [prop for prop in order if not prop.resumed and not prop.over]

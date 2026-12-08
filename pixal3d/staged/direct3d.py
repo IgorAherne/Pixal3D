@@ -2,15 +2,19 @@
 code is the `direct3d` package of its own checkout (Direct3DPaths.code); a Direct3D-V3 prop runs these parts where a
 Pixal3D prop runs ss, cond_lr, lr, upsample and hr (parts.applies):
 
-    d3d_cond    the stages planned (`plan`: the request's, or the highest stage alone whose tokens this card fits,
-                foreseen by direct3d_memory.shortfall), the given shape's tokens at the first one, and DINOv3 ViT-H+
-                on the front picture cut out at every stage's picture size
+    d3d_cond    the plan (`plan`: the request's stages, rising), the first stage's tokens of the given shape, and
+                DINOv3 ViT-H+ on the front picture cut out at every planned stage's picture size
     d3d_sR      the stage at grid R (512, 1024, 1536): its flow sampled on the tokens, the surface extracted by
                 marching cubes; voxelized again by the next stage, or handed on as the prop's mesh (refine.hand_over)
-    d3d_r1024   the 1024 stage alone on the given shape, for a prop whose 1536 stage alone ran out of memory (the
-                stage's tight rung gives it up: `retreat`)
+    d3d_r1024   the 1024 stage alone on the given shape, for a prop whose 1536 stage alone gave way (`retreat`)
 
 then what both refiners share (staged/refine.py): mesh_encode, cond_hr, tex and finish, as for a Hi3D prop.
+
+A stage that does not fit this PC gives way (`way_back`): a later stage to the mesh of the stage before it, a 1536
+stage alone to the 1024 stage alone; it gives way where its card or RAM is foreseen short (direct3d_memory.shortfall:
+at the plan for the first stage, and again at each stage's start), or where it ran out of memory once (its tight
+rung). A first stage with nowhere to go fails the prop as too large; it tries again in smaller row blocks first. The
+prop's notes and the launcher's words say why (`gave_way_words`).
 
 The stages work in the given shape's frame up to a scale and a shift: each fits the mesh it is given by its bounding
 box into its grid (`tokens`), and the chain of those fits takes the last stage's surface back (`given_frame`). No
@@ -20,10 +24,8 @@ the shape's back is read with the shape turned half round (`from_back`), as for 
 
 The networks run through the checkpoint's lean forward (direct3d/models/lean.py: the bits of LEAN_ROWS-token row
 blocks, the token table updated in place, the skips in page-locked RAM the store lends for the sampling), on the
-kernels the card's class gives (staged/direct3d_cards.py); what a stage takes is foreseen by
-staged/direct3d_memory.py.
+kernels the card's class gives (staged/direct3d_cards.py).
 """
-
 
 from __future__ import annotations
 
@@ -40,7 +42,7 @@ from . import direct3d_cards as cards, direct3d_memory as memory, refine
 from .refine import half_turn
 
 STAGES = (512, 1024, 1536)                  # the checkpoint's stages, each named by its grid
-FALLBACK = 1024                             # the stage alone a 1536 stage alone retreats to
+FALLBACK = 1024                             # the stage alone a 1536 stage alone gives way to
 STAGE_PARTS = ("d3d_s512", "d3d_s1024", "d3d_s1536")
 RETREAT_PART = "d3d_r1024"
 PARTS = ("d3d_cond", *STAGE_PARTS, RETREAT_PART)
@@ -48,8 +50,8 @@ NETWORKS = dict(zip(STAGES, ("d3d_t512", "d3d_t1024", "d3d_t1536")))
 ENCODER = "d3d_dino"
 FACE_TARGET = 2_000_000                     # the faces the mesh is reduced to (the checkpoint pipeline's default)
 LEAN_ROWS = 16_384                          # rows a time through the blocks' attention and MLPs (the same bits)
-TIGHT_LEAN_ROWS = 4_096                     # ... on the ladder's tight rung of a stage that has no retreat
-NO_TOKEN_LIMIT = 1 << 40                    # the stages never shrink a mesh to fewer tokens: the rule picks a stage
+TIGHT_LEAN_ROWS = 4_096                     # ... on the tight rung of a stage that has nowhere to give way
+NO_TOKEN_LIMIT = 1 << 40                    # the stages never shrink a mesh to fewer tokens
 
 ENTER = {"d3d_cond": (ENCODER,), **{part: (NETWORKS[stage],) for part, stage in zip(STAGE_PARTS, STAGES)},
          RETREAT_PART: (NETWORKS[FALLBACK],)}
@@ -66,7 +68,7 @@ class Direct3DPaths:
 
 
 # =====================================================================================================================
-# The request
+# The request and its plan
 # =====================================================================================================================
 
 def mesh_key(stage: int) -> str:
@@ -75,14 +77,21 @@ def mesh_key(stage: int) -> str:
 
 
 def asked(req: Any) -> tuple[int, ...]:
-    """The stages the request names (PropRequest.refine_stages), rising; () leaves the choice to `plan`."""
-    return tuple(int(stage) for stage in getattr(req, "refine_stages", ()) or ())
+    """The stages the request names (PropRequest.refine_stages)."""
+    return tuple(int(stage) for stage in req.refine_stages)
 
 
-def stages_problem(stages: tuple[int, ...]) -> str | None:
-    """What is wrong with a request's stages, or None: they rise through STAGES, each at most once."""
-    if any(stage not in STAGES for stage in stages) or list(stages) != sorted(set(stages)):
-        return f"the stages {list(stages)} are not rising grids of {list(STAGES)}"
+def refusal(req: Any, configs: dict[int, dict] | None) -> tuple[str, str] | None:
+    """Why a request cannot be made with the stages on disk (`configs`: register's; None: Direct3D-V3 is not there),
+    before any of its parts runs: (failure kind, words), or None."""
+    if configs is None:
+        return "missing_file", "Direct3D-V3's networks are not installed."
+    stages = asked(req)
+    if not stages or any(stage not in STAGES for stage in stages) or list(stages) != sorted(set(stages)):
+        return "input", f"Direct3D-V3: the stages {list(stages)} are not rising grids of {list(STAGES)}."
+    absent = [stage for stage in stages if stage not in configs]
+    if absent:
+        return "missing_file", f"Direct3D-V3's {absent[0]} stage is not on this PC."
     return None
 
 
@@ -93,16 +102,27 @@ def from_back(req: Any) -> bool:
 
 
 def planned(prop: Any) -> tuple[int, ...]:
-    """The prop's stages: as d3d_cond planned them (PropState.stages), before that the request's or the highest
-    stage alone (what the read-ahead of the networks goes by)."""
-    return tuple(prop.stages) or asked(prop.req) or (STAGES[-1],)
+    """The prop's stages: as d3d_cond planned them (PropState.stages), before that the request's (what the read-ahead
+    of the networks goes by)."""
+    return tuple(prop.stages) or asked(prop.req)
+
+
+def way_back(stages: tuple[int, ...], stage: int) -> str | None:
+    """Where stage `stage` of the plan `stages` goes when it does not fit: "before" (a later stage: the mesh of the
+    stage before it is handed over), "fallback" (a 1536 stage alone: the 1024 stage alone on the given shape), or None
+    (any other first stage: below 1024 a refinement rewrites the shape instead of sharpening it)."""
+    if stages.index(stage):
+        return "before"
+    return "fallback" if stages == (STAGES[-1],) else None
 
 
 def applies(part: str, prop: Any) -> bool:
+    """A planned stage until one gave way; the fallback where a stage alone gave way to it."""
+    stages = planned(prop)
     if part in STAGE_PARTS:
-        return STAGES[STAGE_PARTS.index(part)] in planned(prop)
+        return STAGES[STAGE_PARTS.index(part)] in stages and not prop.retreated
     if part == RETREAT_PART:
-        return bool(prop.retreated) and len(planned(prop)) == 1
+        return prop.retreated and way_back(stages, stages[0]) == "fallback"
     return True
 
 
@@ -115,7 +135,7 @@ def spent(part: str, prop: Any) -> tuple[str, ...]:
         stage = STAGES[STAGE_PARTS.index(part)]
         index = stages.index(stage)
         read = ("d3d_coords",) if index == 0 else (mesh_key(stages[index - 1]),)
-        if prop.retreated and len(stages) == 1:         # the retreat reads the given shape and its picture again
+        if prop.retreated and way_back(stages, stage) == "fallback":    # it reads the given shape and picture again
             return read
         if stage == stages[-1] or prop.retreated:
             return ("d3d_cond", refine.GIVEN, *read, *(("d3d_rng",) if index else ()))
@@ -134,7 +154,7 @@ def spent(part: str, prop: Any) -> tuple[str, ...]:
 def register(loader: Any, paths: Direct3DPaths) -> dict[int, dict]:
     """Tell the loader where Direct3D-V3's networks lie; their configs are read, no weights. Returns each stage's
     config (the engine keeps them: engine.direct3d_stages), of the stages on disk: one not downloaded (the 512 stage,
-    which only a cascade reads) is left out, and a request that names it fails (`plan`)."""
+    which only a cascade reads) is left out, and a request that names it is refused (`refusal`)."""
     if str(paths.code) not in sys.path:
         sys.path.insert(0, str(paths.code))
     with open(paths.stages / "model_index.json", "r", encoding="utf-8") as handle:
@@ -158,9 +178,9 @@ def register(loader: Any, paths: Direct3DPaths) -> dict[int, dict]:
 
 
 def stage_network(config: dict, file: Path, device: str) -> Any:
-    """A stage's flow on the card, read tensor by tensor from its file: the linears `int8_layer` names as int8 GEMMs
-    made from the file's int8 weights where `kernels` says, every other weight in fp16 (w8g32 rebuilt to fp16, or
-    fp16 or fp32 cast); its forward the lean one (with the layers lean.prepare reshapes for it)."""
+    """A stage's flow on the card, read tensor by tensor from its file: the linears direct3d_cards.int8_layer names
+    as int8 GEMMs made from the file's int8 weights where the card's kernels say, every other weight in fp16 (w8g32
+    rebuilt to fp16, or fp16 or fp32 cast); its forward the lean one (with the layers lean.prepare reshapes for it)."""
     from direct3d.models import lean
     from direct3d.models.checkpoint import load_denoiser
 
@@ -172,14 +192,12 @@ def stage_network(config: dict, file: Path, device: str) -> Any:
 
 
 def picture_encoder(folder: Path, device: str) -> Any:
-    """DINOv3 ViT-H+/16 in fp16 on the card, as the checkpoint's pipeline builds it; its attention as the card's
-    class runs it (`encoder`)."""
+    """DINOv3 ViT-H+/16 in fp16 on the card, as the checkpoint's pipeline builds it; as the card's class runs it."""
     from direct3d.models.image_encoder import DINOv3FeatureExtractor
 
     encoder = DINOv3FeatureExtractor(str(folder), dtype=cards.DTYPE, local_files_only=True).to(device)
     cards.encoder(encoder)
     return encoder
-
 
 
 # =====================================================================================================================
@@ -195,8 +213,6 @@ def tokens(vertices: torch.Tensor, faces: torch.Tensor, stage: int, config: dict
     coords, (center, factor) = mesh_patches(vertices, faces, stage, config["denoiser"]["patch_size"], NO_TOKEN_LIMIT,
                                             shrink=False)
     return coords, center, torch.as_tensor(factor, device=coords.device)
-
-
 
 
 def condition(encoder: Any, picture: Any, sizes: list[int]) -> dict[str, torch.Tensor]:
@@ -258,8 +274,7 @@ def _given(ctx: Any, prop: Any) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def too_large(stage: int, count: int, lack: memory.Lack) -> str:
-    """The words of a prop that no stage fits: below the 1024 stage a refinement rewrites the shape instead of
-    sharpening it, and a mesh shrunk into fewer tokens comes out softer than the 1024 stage, so none is made."""
+    """The words of a prop whose first stage has nowhere to give way and does not fit."""
     return (f"This shape is too large to refine with Direct3D-V3 on this PC: its {count:,} tokens at {stage} "
             f"needed {lack.words()}. Hi3D can refine it.")
 
@@ -276,48 +291,58 @@ def gave_way_words(stage: int, lack: memory.Lack | None, surface: bool = False) 
     return f"Direct3D-V3's {stage} level needed {lack.words()}: close other programs and refine again."
 
 
+def _retreat_note(stage: int, to: int, lack: memory.Lack | None, surface: bool = False) -> dict:
+    """The notes' record of a stage given way: from, to, what was short ("card" for an out-of-memory as it ran), the
+    artist's words, and the need and the room where they were foreseen."""
+    note = {"from": stage, "to": to, "by": lack.by if lack else "card", "why": gave_way_words(stage, lack, surface)}
+    if lack is not None:
+        note.update(needed_mib=round(lack.needed_mib), free_mib=round(lack.free_mib))
+    return note
+
+
 def plan(ctx: Any, prop: Any, vertices: torch.Tensor, faces: torch.Tensor
-         ) -> tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The prop's stages and its tokens at the first one (coords, centre, factor): the request's stages as asked, or
-    the highest stage alone whose tokens fit (direct3d_memory.shortfall) (1536, else 1024; never a mesh shrunk to fewer
-    tokens). PropFailed (kind "oom") where not even the 1024 stage fits this PC (`too_large`)."""
-    configs, request = ctx.engine.direct3d_stages, prop.req
-    named = asked(request)
-    if named:
-        problem = stages_problem(named)
-        if problem:
-            raise _parts().PropFailed(f"Direct3D-V3: {problem}.", "input")
-        absent = [stage for stage in named if stage not in configs]
-        if absent:
-            raise _parts().PropFailed(f"Direct3D-V3's {absent[0]} stage is not on this PC.", "missing_file")
-        return (named, *tokens(vertices, faces, named[0], configs[named[0]]))
-    for stage in (STAGES[-1], FALLBACK):
-        found = tokens(vertices, faces, stage, configs[stage])
-        lacks = memory.shortfall(ctx, found[0], configs[stage], NETWORKS[stage] not in ctx.loader.loaded())
-        if lacks is None:
-            return ((stage,), *found)
-        count = found[0].shape[0]
-        del found
-    raise _parts().PropFailed(too_large(FALLBACK, count, lacks), "oom")
+         ) -> tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor, memory.Lack | None]:
+    """The prop's stages and its tokens at the first one (coords, centre, factor): the request's, its first stage
+    foreseen against this PC's card and RAM (direct3d_memory.shortfall) - a 1536 stage alone that would not fit gives
+    way to the 1024 stage alone (what it lacked is returned); a first stage with nowhere to go fails the prop
+    (PropFailed, kind "oom": `too_large`), as does a fallback that would not fit either. Never a mesh shrunk to fewer
+    tokens."""
+    configs, stages = ctx.engine.direct3d_stages, asked(prop.req)
+    first = stages[0]
+    found = tokens(vertices, faces, first, configs[first])
+    lack = memory.shortfall(ctx, found[0], configs[first], NETWORKS[first] not in ctx.loader.loaded())
+    if lack is None:
+        return (stages, *found, None)
+    if way_back(stages, first) != "fallback":
+        raise _parts().PropFailed(too_large(first, found[0].shape[0], lack), "oom")
+    del found
+    found = tokens(vertices, faces, FALLBACK, configs[FALLBACK])
+    lacks = memory.shortfall(ctx, found[0], configs[FALLBACK], NETWORKS[FALLBACK] not in ctx.loader.loaded())
+    if lacks is not None:
+        raise _parts().PropFailed(too_large(FALLBACK, found[0].shape[0], lacks), "oom")
+    return ((FALLBACK,), *found, lack)
 
 
 def cond(ctx: Any, prop: Any, mode: str) -> None:
     """The plan, the first stage's tokens, and the picture's contexts at every planned stage's size - and at the
-    fallback's where a 1536 stage alone may retreat to it."""
+    fallback's where a 1536 stage alone may give way to it."""
     store, configs = ctx.store, ctx.engine.direct3d_stages
     vertices, faces = _given(ctx, prop)
-    stages, coords, center, factor = plan(ctx, prop, vertices, faces)
+    stages, coords, center, factor, lack = plan(ctx, prop, vertices, faces)
     del vertices, faces
     ctx.check()
-    alone = stages == (STAGES[-1],)
-    sizes = sorted({configs[stage]["image_size"] for stage in (*stages, *((FALLBACK,) if alone else ()))})
+    later = (FALLBACK,) if way_back(stages, stages[0]) == "fallback" else ()
+    sizes = sorted({configs[stage]["image_size"] for stage in (*stages, *later)})
     with torch.inference_mode():
         contexts = condition(_parts()._network(ctx, ENCODER), store.get_small(prop.id, "cutout"), sizes)
+    noted = {"stages": list(stages), "asked": list(asked(prop.req)), "tokens": int(coords.shape[0])}
+    if lack is not None:
+        noted["retreat"] = _retreat_note(asked(prop.req)[0], FALLBACK, lack)
+        print(f"[D3D] {prop.id}: {noted['retreat']['why']} The {FALLBACK} level is made instead.", flush=True)
     notes = store.get_small(prop.id, "notes")
     store.put_device(prop.id, "d3d_cond", contexts)
     store.put_small(prop.id, "d3d_coords", {"coords": coords.cpu(), "center": center.cpu(), "factor": factor.cpu()})
-    store.put_small(prop.id, "notes", {**notes, "direct3d": {"stages": list(stages), "asked": list(asked(prop.req)),
-                                                             "tokens": int(coords.shape[0])}})
+    store.put_small(prop.id, "notes", {**notes, "direct3d": noted})
     prop.stages = stages
 
 
@@ -382,54 +407,50 @@ def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: t
                      np.ascontiguousarray(faces.long().cpu().numpy()), FACE_TARGET, from_back(prop.req), held)
 
 
-def _note_retreat(ctx: Any, prop: Any, stage: int, kept: int | None, lack: memory.Lack | None) -> None:
-    """The prop's notes say that its `stage` was given up for the memory, why (`lack`: what was short, needed and
-    free; None: it ran out of video memory as it ran) and which stage's mesh it has: `kept`, or the fallback's (None:
-    d3d_r1024 makes it). One log line says the same."""
+def _give_way(ctx: Any, prop: Any, stage: int, before: dict | None, lack: memory.Lack | None) -> None:
+    """Stage `stage` given up for the memory (`lack`: what was foreseen short; None: it ran out as it ran): the mesh
+    of the stage before handed over where there is one (`before`), else the fallback follows (d3d_r1024). The prop's
+    notes and one log line say why and which stage's mesh it has."""
+    stages = planned(prop)
+    kept = stages[stages.index(stage) - 1] if before is not None else None
+    if before is not None:
+        _hand_over(ctx, prop, kept, **before)
     store = ctx.store
     notes = store.get_small(prop.id, "notes")
     noted = dict(notes.get("direct3d") or {})
-    to, why = kept or FALLBACK, gave_way_words(stage, lack, noted.pop("surface_lost", None) == stage)
-    retreat = {"from": stage, "to": to, "by": lack.by if lack else "card", "why": why}
-    if lack is not None:
-        retreat.update(needed_mib=round(lack.needed_mib), free_mib=round(lack.free_mib))
+    retreat = _retreat_note(stage, kept or FALLBACK, lack, noted.pop("surface_lost", None) == stage)
     noted.update(retreat=retreat, stages=[s for s in noted.get("stages", []) if s < stage] or [FALLBACK])
     store.put_small(prop.id, "notes", {**notes, "direct3d": noted})
-    print(f"[D3D] {prop.id}: {why} The {to} level is made instead.", flush=True)
+    print(f"[D3D] {prop.id}: {retreat['why']} The {retreat['to']} level is made instead.", flush=True)
+    prop.retreated = True
 
 
 def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
-    """Stage `stage` of the prop's plan. Its tokens: d3d_cond's for the first stage, else the stage before's mesh
-    voxelized again; a later stage foreseen not to fit keeps the stage before's mesh. The 1536 stage that ran out of
-    memory (its tight rung), or asked for alone and foreseen not to fit, is given up the same way - for the fallback
-    stage alone where it was alone (`retreat`)."""
+    """Stage `stage` of the prop's plan. Its tokens: d3d_coords for the first stage, else the stage before's mesh
+    voxelized again. It gives way where it has somewhere to go (`way_back`) and is foreseen not to fit at its start or
+    ran out of memory once; a stage with nowhere to go foreseen not to fit fails the prop (`too_large`)."""
     store, device, part = ctx.store, ctx.device, STAGE_PARTS[STAGES.index(stage)]
     stages = planned(prop)
     index = stages.index(stage)
     config = ctx.engine.direct3d_stages[stage]
-    gives_up = mode != "normal" and stage == STAGES[-1]     # (an attempt at the full stage ran out of memory)
     generator = torch.Generator(device)
     if index == 0:
+        before = None
         stored = store.get_small(prop.id, "d3d_coords")
         coords, center, factor = (stored[key].to(device) for key in ("coords", "center", "factor"))
-        lack = memory.shortfall(ctx, coords, config, False) if stage == STAGES[-1] else None
-        if gives_up or lack is not None:
-            _note_retreat(ctx, prop, stage, None, lack)
-            prop.retreated = True
-            return
         generator.manual_seed(int(prop.req.seed))
     else:
         before = {key: value.to(device) for key, value in
                   store.get_large(prop.id, mesh_key(stages[index - 1])).items()}
         coords, c, f = tokens(before["vertices"], before["faces"], stage, config)
-        lack = memory.shortfall(ctx, coords, config, False)
-        if gives_up or lack is not None:
-            _hand_over(ctx, prop, stages[index - 1], **before)
-            _note_retreat(ctx, prop, stage, stages[index - 1], lack)
-            prop.retreated = True
-            return
         center, factor = before["center"] + c / before["factor"], before["factor"] * f
         generator.set_state(store.get_small(prop.id, "d3d_rng")["state"])
+    lack = memory.shortfall(ctx, coords, config, False)
+    if way_back(stages, stage) is not None and (lack is not None or mode != "normal"):
+        _give_way(ctx, prop, stage, before, lack)
+        return
+    if lack is not None:
+        raise _parts().PropFailed(too_large(stage, coords.shape[0], lack), "oom")
     vertices, faces = _run(ctx, prop, mode, part, stage, coords, generator)
     if stage == stages[-1]:
         _hand_over(ctx, prop, stage, vertices, faces, center, factor)
@@ -440,7 +461,7 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
 
 
 def retreat(ctx: Any, prop: Any, mode: str) -> None:
-    """The fallback stage alone on the given shape, for a prop whose 1536 stage alone did not fit: its own tokens and
+    """The fallback stage alone on the given shape, for a prop whose 1536 stage alone gave way: its own tokens and
     seed, as when it is asked for alone."""
     config = ctx.engine.direct3d_stages[FALLBACK]
     vertices, faces = _given(ctx, prop)
