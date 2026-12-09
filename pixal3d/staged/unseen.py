@@ -66,7 +66,10 @@ def kept(given: tuple[np.ndarray, np.ndarray], refined: tuple[np.ndarray, np.nda
     grid = Grid.around((given[0], refined[0]), resolution)
     surfaces = Surface(*refined, grid, device), Surface(*given, grid, device)
     weight = shown(surfaces, grid)
-    return surface(surfaces, weight, grid, band(surfaces, grid), parents)
+    vertices, faces = surface(surfaces, weight, grid, band(surfaces, grid), parents)
+    if not np.isfinite(vertices).all():
+        raise RuntimeError(f"{int((~np.isfinite(vertices).all(1)).sum())} of the kept surface's points are not finite")
+    return vertices, faces
 
 
 # =====================================================================================================================
@@ -257,7 +260,7 @@ def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
 
         def on_card(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             distance, face, weights = bvh.signed_distance(points.float(), return_uvw=True, mode="watertight")
-            return distance.double(), (vertices[faces[face]] * weights.double()[:, :, None]).sum(1)
+            return distance.double(), on_faces(points, vertices, faces, face, weights)
 
         return on_card
     a, b, c = (vertices[faces[:, k]] for k in range(3))
@@ -278,6 +281,20 @@ def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
         return torch.cat(distances), torch.cat(nearest)
 
     return every_triangle
+
+
+def on_faces(points: torch.Tensor, vertices: torch.Tensor, faces: torch.Tensor, face: torch.Tensor,
+             weights: torch.Tensor) -> torch.Tensor:
+    """The nearest points [N, 3] (float64) on the triangles `face` that the BVH found for `points`, from its weights
+    of their corners; a triangle of no area (a reduced mesh has some) gets no weights from it (0 / 0), and the point
+    nearest to it is worked out here instead."""
+    corners = vertices[faces[face]]
+    nearest = (corners * weights.double()[:, :, None]).sum(1)
+    lost = (~torch.isfinite(weights).all(1)).nonzero().squeeze(1)
+    if len(lost):
+        found = corners[lost]
+        nearest[lost] = closest_on_triangles(points[lost].double(), found[:, 0], found[:, 1], found[:, 2])
+    return nearest
 
 
 def closest_on_triangles(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
