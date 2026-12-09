@@ -407,7 +407,8 @@ def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: t
     held = (size(NETWORKS[stage]) if size is not None else None) or memory.weights_mib(cards.kernels(ctx.device))
     vertices = given_frame(vertices, center, factor)
     refine.hand_over(ctx, prop, np.ascontiguousarray(vertices.double().cpu().numpy()),
-                     np.ascontiguousarray(faces.long().cpu().numpy()), FACE_TARGET, from_back(prop.req), held)
+                     np.ascontiguousarray(faces.long().cpu().numpy()), FACE_TARGET, from_back(prop.req), held,
+                     NETWORKS[stage])
 
 
 def _give_way(ctx: Any, prop: Any, stage: int, before: dict | None, lack: memory.Lack | None) -> None:

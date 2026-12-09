@@ -57,6 +57,9 @@ class PropRequest:
     refine_from_back: bool = False  # a refining request whose cut-out (Prepared.cutout) shows the shape's back: the
     #                                 refiner refines it turned half round, as that picture's front, and it is turned
     #                                 back before anything else reads it (refine.hand_over)
+    refine_keep_unseen: bool = False  # a refining request whose refined mesh keeps the given shape's surface where
+    #                                 its picture does not show it (staged/unseen.py); False: the refiner's surface
+    #                                 everywhere
     refine_stages: tuple = ()       # a Direct3D-V3 prop (which always refines the shape hooks.prepare gives): its
     #                                 stages, each named by its grid (512 | 1024 | 1536, rising: the first refines the
     #                                 given shape, each later one the mesh of the one before; a stage that does not

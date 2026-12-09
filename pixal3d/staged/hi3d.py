@@ -37,7 +37,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import refine
+from . import refine, unseen
 from .refine import half_turn
 
 STRUCTURES = (64, 128, 192)                 # each pass's structure grid; the decoder extracts at 8x
@@ -109,14 +109,18 @@ def applies(part: str, req: Any) -> bool:
 
 def spent(part: str, req: Any) -> tuple[str, ...]:
     """What nobody reads once `part` is over for this prop (a refining one was given its shape: it never had the
-    sparse structure's items). "mesh_encode" is the shared part's (refine.py), where Hi3D's own leftovers go."""
+    sparse structure's items; one that keeps what its picture does not show reads its shape again as the last pass's
+    mesh is handed over). "mesh_encode" is the shared part's (refine.py), where Hi3D's own leftovers go."""
     given = refining(req) > 0
+    kept = given and unseen.keeps_unseen(req)
     if part == "hi3d_cond":
-        return (refine.GIVEN if given else "hi3d_ss64", "cutout")
+        if not given:
+            return ("hi3d_ss64", "cutout")
+        return ("cutout",) if kept else (refine.GIVEN, "cutout")
     if part in SAMPLE_PARTS and SAMPLE_PARTS.index(part) == passes(req) - 1:
         return ("hi3d_cond", "hi3d_coords")
     if part in DECODE_PARTS:
-        return ("hi3d_lat",)
+        return ("hi3d_lat", refine.GIVEN) if kept and DECODE_PARTS.index(part) == passes(req) - 1 else ("hi3d_lat",)
     if part == "mesh_encode":
         return ("hi3d_frames", "hi3d_rng", "rng_ss") if given else ("hi3d_frames", "hi3d_rng", "rng_ss", "coords_ss")
     return ()
@@ -667,7 +671,7 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
         decoder = (size("hi3d_vae") if size is not None else None) or DECODER_MIB
         # (refined as its back's picture shows it: hand_over turns it into the given shape's frame again)
         refine.hand_over(ctx, prop, back_to_coarse(vertices, frames), faces, FACE_TARGETS[rung(prop.req, index)],
-                         from_back(prop.req), decoder)
+                         from_back(prop.req), decoder, "hi3d_vae")
         store.put_small(prop.id, "hi3d_frames", frames)
     ctx.emit(_parts().Event("step", part, prop.id, 2, 2))
 

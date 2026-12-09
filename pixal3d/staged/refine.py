@@ -3,8 +3,9 @@ whose shape is a mesh one of them makes: the given shape in, the refined mesh ha
 
     given_mesh     the shape a refining request starts from (parts.cutout puts it: Prepared.mesh, the engine's frame)
     refined_mesh   the refiner's last mesh: back in the given shape's frame (and turned back where the picture showed
-                   its back: half_turn), reduced to the refiner's face target, fitted into the cube with the fit's
-                   scale beside it (`hand_over`, `into_cube`)
+                   its back: half_turn), the given shape's surface kept where the picture does not show it where the
+                   request asks (`kept_unseen`, staged/unseen.py), reduced to the refiner's face target, fitted into
+                   the cube with the fit's scale beside it (`hand_over`, `into_cube`)
     mesh_encode    the part: the mesh into TRELLIS.2's shape latent (the encoder paired with the shape decoder Pixal3D
                    ships, downloaded with Hi3D): the texture flow's input and tokens, and the texture decoder's guide
                    tables from the mesh's own voxels (mesh_subs); then cond_hr, tex and finish as for a Pixal3D prop
@@ -24,6 +25,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from . import unseen
+
 GEOMETRIES = ("hi3d", "direct3d")           # the geometries whose shape is a refiner's mesh (types.GEOMETRIES)
 CLOSED = frozenset(GEOMETRIES)              # ... and whose mesh is one closed surface (DecodedMesh.closed)
 GIVEN, MESH, SUBS = "given_mesh", "refined_mesh", "mesh_subs"       # the store's items (above)
@@ -37,11 +40,14 @@ def makes_mesh(req: Any) -> bool:
 
 
 def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, target: int, turned: bool,
-              holding_mib: float) -> None:
+              holding_mib: float, network: str | None = None) -> None:
     """The refiner's last mesh, in the given shape's frame (turned half round where `turned`: the picture showed its
-    back), as the prop's `refined_mesh`: turned back, reduced to `target` faces, fitted into the cube; and for a
+    back), as the prop's `refined_mesh`: with the given shape's surface where the picture does not show it where the
+    request keeps that (`kept_unseen`), turned back, reduced to `target` faces, fitted into the cube; and for a
     textured prop its dual grid started ahead at the resolution `mesh_encode` is foreseen to settle on (`holding_mib`:
-    the refiner's network on the card now, where the shape encoder will stand)."""
+    the refiner's network on the card now, `network`, where the shape encoder will stand)."""
+    if unseen.keeps_unseen(prop.req):
+        vertices, faces = kept_unseen(ctx, prop, vertices, faces, target, turned, network)
     began = time.perf_counter()
     if turned:
         vertices = half_turn(vertices)
@@ -63,6 +69,56 @@ def _parts() -> Any:
     from . import parts
 
     return parts
+
+
+KEEP_TRIES = ("beside", "alone")
+
+
+def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, target: int, turned: bool,
+                network: str | None) -> tuple[np.ndarray, np.ndarray]:
+    """The refiner's mesh (reduced to `target` faces first) with the given shape's surface where the picture does not
+    show it (unseen.kept), in the picture's frame: made beside the refiner's network, else once more with the network
+    and PyTorch's cached blocks let go and in smaller parts. The refinement is never lost to it: where it cannot be
+    made (the card's memory, or any error) the refiner's mesh goes on as it came, and the prop's notes and the log
+    say why (notes "keep_unseen")."""
+    from .runner import classify, describe
+    from .types import Cancelled
+
+    began = time.perf_counter()
+    given = ctx.store.get_large(prop.id, GIVEN)
+    shape = given["vertices"].double().numpy()
+    shape = (half_turn(shape) if turned else shape, given["faces"].long().numpy())
+    refined = simplified(vertices, faces, target, ctx.device)
+    cuda = torch.device(ctx.device).type == "cuda"
+    made, noted = None, {}
+    for attempt in KEEP_TRIES:
+        if attempt != "beside" and network is not None and network in ctx.loader.loaded():
+            ctx.loader.drop(network)
+        if cuda:
+            torch.cuda.empty_cache()
+        try:
+            with torch.inference_mode():
+                made = unseen.kept(shape, refined, int(prop.req.resolution), ctx.device,
+                                   unseen.PARENTS if attempt == "beside" else unseen.PARENTS // 4)
+            break
+        except Cancelled:
+            raise
+        except Exception as error:  # noqa: BLE001 - whatever it was, the refinement itself is finished
+            kind = classify(error)
+            noted = {"kept": False, "by": "card" if kind == "oom" else kind, "error": describe(error)[:300]}
+            if kind != "oom":
+                break
+    seconds = round(time.perf_counter() - began, 1)
+    notes = ctx.store.get_small(prop.id, "notes")
+    if made is None:
+        ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {**noted, "seconds": seconds}})
+        print(f"[REFINE] {prop.id}: what the picture does not show could not be kept ({noted['error']}); the "
+              f"refined surface is handed over everywhere ({seconds} s)", flush=True)
+        return vertices, faces
+    ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {"kept": True, "seconds": seconds}})
+    print(f"[REFINE] {prop.id}: the given surface kept where the picture does not show it: {len(made[1]):,} faces "
+          f"({seconds} s)", flush=True)
+    return made
 
 
 def half_turn(vertices: np.ndarray) -> np.ndarray:

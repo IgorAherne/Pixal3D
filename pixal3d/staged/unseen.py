@@ -1,0 +1,416 @@
+"""A refinement that keeps what its picture does not show (PropRequest.refine_keep_unseen).
+
+A refiner reads one picture and makes the whole surface anew, so what the picture does not show is its guess - and
+smoother than the shape it was given. With the switch on, the refined mesh takes the refiner's surface where the
+picture shows it and the given shape's surface everywhere else, as one closed surface (`kept`):
+
+    the frame     the picture's: its viewer at +Z (the refiner's own frame; the shapes turned half round where the
+                  picture showed the back), on the grid of the request's resolution (`Grid`)
+    distances     both surfaces as signed distances at the grid's points (`Surface`), from the nearest triangle and the
+                  normals around the nearest point (outside where it lies in front of them): by the card's BVH
+                  (cumesh), or over every triangle where there is no card (small shapes: the engine's checks). Local,
+                  so a given shape with holes or with overlapping parts gets a sign that is wrong only near them
+    shown         how much the picture shows a place (`shown`): the front half of the first slab of the shapes the
+                  viewer's ray passes through, blurred over SOFT_VOXELS - 1 on the side the picture shows, 0 on the far
+                  side and behind whatever stands in front of it, a soft change at the sides and along outlines
+    the blend     shown x the refined distance + (1 - shown) x the given one, with the weight read where the point's
+                  nearest refined surface point lies: the same across the gap between the two surfaces, so the blend
+                  crosses zero once there however far apart they lie (`blend`)
+    the surface   marching cubes (marching.py) over the cells the blend may cross zero in (`band`: near either surface
+                  or between them, found from coarse cells down), and over every cell around an edge the surface
+                  crosses until none is left out (`surface`): closed whatever the signs
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from . import marching
+
+# The weight's blur (a Gaussian's sigma, in cells of the request's grid). The change from the refined surface to the
+# given one spans about four sigmas at the sides; across it the blend slopes from one surface to the other, so a
+# wider blur hides a larger difference between them, and a narrower one keeps more of the refined surface near the
+# outline and on both faces of thin parts.
+SOFT_VOXELS = 8.0
+WEIGHT_CELL = 8             # grid cells a cell of the weight's grid spans each way (its blur makes it smooth)
+FLAT = 0.02                 # a blurred weight within FLAT of 0 or 1 is 0 or 1: the change ends where the blur does
+BASE_CELL = 32              # grid cells the band's search starts from each way (the grid's size is a multiple)
+MARGIN = 4                  # grid cells around both shapes' box
+QUERY_POINTS = 1 << 22      # points a distance query takes at a time
+BRUTE_PAIRS = 1 << 22       # point-triangle pairs a time where the distances are found without a card
+CANDIDATES = 1 << 22        # triangle-column pairs a time of the columns' rasterization
+PARENTS = 1 << 18           # cells of the band (two grid cells wide) the surface is made of at a time
+ROUNDS = 64                 # rounds of cells added around crossed edges at most (one or two where the signs hold)
+
+OFFSETS = torch.tensor([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)])
+LATTICE = torch.tensor([[x, y, z] for x in (0, 1, 2) for y in (0, 1, 2) for z in (0, 1, 2)])
+
+
+def keeps_unseen(req: Any) -> bool:
+    """Whether the refinement keeps what its picture does not show (PropRequest.refine_keep_unseen)."""
+    return bool(getattr(req, "refine_keep_unseen", False))
+
+
+def kept(given: tuple[np.ndarray, np.ndarray], refined: tuple[np.ndarray, np.ndarray], resolution: int,
+         device: str, parents: int = PARENTS) -> tuple[np.ndarray, np.ndarray]:
+    """One closed surface: the refined one where the picture shows it, the given one elsewhere. Both meshes (vertices,
+    faces) in the picture's frame, its viewer at +Z; the result too (float64 vertices, int64 faces). `parents`: the
+    band's cells the surface is made of at a time (the step's card memory goes with it)."""
+    grid = Grid.around((given[0], refined[0]), resolution)
+    surfaces = Surface(*refined, grid, device), Surface(*given, grid, device)
+    weight = shown(surfaces, grid)
+    return surface(surfaces, weight, grid, band(surfaces, grid), parents)
+
+
+# =====================================================================================================================
+# The grid and the surfaces' distances
+# =====================================================================================================================
+
+@dataclass(frozen=True)
+class Grid:
+    """Grid point (i, j, k), 0 <= i <= size[0] and so on, lies at (origin + (i, j, k)) * step in the shapes' frame."""
+    origin: tuple[int, int, int]
+    size: tuple[int, int, int]
+    step: float
+
+    @staticmethod
+    def around(vertices: tuple[np.ndarray, ...], resolution: int) -> "Grid":
+        step = 1.0 / resolution
+        low = np.min([np.asarray(v).min(0) for v in vertices], 0) / step - MARGIN
+        high = np.max([np.asarray(v).max(0) for v in vertices], 0) / step + MARGIN
+        origin = np.floor(low / BASE_CELL).astype(np.int64) * BASE_CELL
+        size = np.ceil((high - origin) / BASE_CELL).astype(np.int64) * BASE_CELL
+        return Grid(tuple(int(o) for o in origin), tuple(int(s) for s in size), step)
+
+    def key(self, points: torch.Tensor) -> torch.Tensor:
+        """One integer per grid point [N, 3], rising with x, then y, then z."""
+        return (points[:, 0] * (self.size[1] + 1) + points[:, 1]) * (self.size[2] + 1) + points[:, 2]
+
+    def point(self, keys: torch.Tensor) -> torch.Tensor:
+        """The grid points [N, 3] of keys (`key`'s inverse)."""
+        ny, nz = self.size[1] + 1, self.size[2] + 1
+        return torch.stack((keys // (ny * nz), keys // nz % ny, keys % nz), 1)
+
+    def place(self, points: torch.Tensor) -> torch.Tensor:
+        """Grid coordinates [N, 3] (integer or not) in the shapes' frame, float64."""
+        return (points.double() + torch.tensor(self.origin, dtype=torch.float64, device=points.device)) * self.step
+
+
+class Surface:
+    """A mesh's signed distances at grid points (outside above zero, in the shapes' units), and its crossings of the
+    grid's columns along Z."""
+
+    def __init__(self, vertices: np.ndarray, faces: np.ndarray, grid: Grid, device: str):
+        self.grid = grid
+        self.vertices = torch.as_tensor(np.asarray(vertices), dtype=torch.float64, device=device)
+        self.faces = torch.as_tensor(np.asarray(faces), dtype=torch.long, device=device)
+        self.nearest = signed_distances(self.vertices, self.faces)
+        self.bottom = (grid.origin[2] - 1) * grid.step                  # below every crossing ...
+        self.span = (grid.size[2] + 2) * grid.step                      # ... and a column's height above it
+        self.keys = column_crossings(self.vertices, self.faces, grid, self.bottom, self.span)
+        columns = (grid.size[0] + 1) * (grid.size[1] + 1)
+        self.first = torch.searchsorted(self.keys, torch.arange(columns + 1, device=device).double() * self.span)
+
+    def signed(self, points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The signed distances of grid points [N, 3] (float64) and the nearest surface points [N, 3]."""
+        found = [self.nearest(self.grid.place(part)) for part in points.split(QUERY_POINTS)]
+        return torch.cat([d for d, _ in found]), torch.cat([p for _, p in found])
+
+    def slab(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per grid column: the height where a ray from the viewer (+Z) first crosses the surface, the next crossing,
+        and whether there are both."""
+        count = self.first[1:] - self.first[:-1]
+        there = count >= 2
+        if not len(self.keys):
+            return torch.zeros_like(count, dtype=torch.float64), torch.zeros_like(count, dtype=torch.float64), there
+        heights = self.keys - torch.repeat_interleave(
+            torch.arange(len(count), device=count.device).double() * self.span, count) + self.bottom
+        last = (self.first[1:] - 1).clamp(0, len(heights) - 1)
+        enter = torch.where(there, heights[last], 0.0)
+        leave = torch.where(there, heights[(last - 1).clamp_min(0)], 0.0)
+        return enter, leave, there
+
+
+def column_crossings(vertices: torch.Tensor, faces: torch.Tensor, grid: Grid, bottom: float, span: float
+                     ) -> torch.Tensor:
+    """The mesh's crossings of the grid's columns along Z, sorted, as column x span + (height - bottom) (float64).
+    A column through an edge or a corner that several triangles share crosses one of them: the edge test breaks ties
+    as if the column stood a hair to the right and above (the rasterizers' top-left rule), on edge values every
+    triangle sharing the edge computes alike."""
+    device = vertices.device
+    xy = vertices[:, :2] / grid.step - torch.tensor(grid.origin[:2], dtype=torch.float64, device=device)
+    a, b, c = (xy[faces[:, k]] for k in range(3))
+    za, zb, zc = (vertices[faces[:, k], 2] for k in range(3))
+    area = _edge(a, b, c)
+    low = torch.ceil(torch.minimum(torch.minimum(a, b), c)).clamp_min(0).long()
+    high = torch.minimum(torch.floor(torch.maximum(torch.maximum(a, b), c)).long(),
+                         torch.tensor(grid.size[:2], device=device))
+    size = (high - low + 1).clamp_min(0)
+    size[area == 0] = 0                 # seen edge-on: no column crosses it
+    count = size.prod(1)
+    ends = count.cumsum(0)
+    keys = []
+    start = 0
+    while start < len(faces):
+        base = int(ends[start - 1]) if start else 0
+        stop = max(int(torch.searchsorted(ends, base + CANDIDATES, right=True)), start + 1)
+        n = count[start:stop]
+        owner = torch.repeat_interleave(torch.arange(start, stop, device=device), n)
+        if len(owner):
+            local = torch.arange(len(owner), device=device) + base - torch.repeat_interleave(ends[start:stop] - n, n)
+            column = torch.stack((local // size[owner, 1], local % size[owner, 1]), 1) + low[owner]
+            p = column.double()
+            pa, pb, pc = a[owner], b[owner], c[owner]
+            turn = torch.sign(area[owner])
+            e_ab, e_bc, e_ca = _edge(pa, pb, p), _edge(pb, pc, p), _edge(pc, pa, p)
+            hit = (_covers(turn * e_ab, turn[:, None] * (pb - pa)) & _covers(turn * e_bc, turn[:, None] * (pc - pb))
+                   & _covers(turn * e_ca, turn[:, None] * (pa - pc)))
+            o = owner[hit]
+            height = (e_bc[hit] * za[o] + e_ca[hit] * zb[o] + e_ab[hit] * zc[o]) / area[o]
+            index = column[hit, 0] * (grid.size[1] + 1) + column[hit, 1]
+            keys.append(index.double() * span + (height - bottom))
+        start = stop
+    return torch.sort(torch.cat(keys) if keys else torch.zeros(0, dtype=torch.float64, device=device)).values
+
+
+def _edge(p: torch.Tensor, q: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+    """The edge function of p -> q at r (> 0: r to its left), computed from the edge's ends in one order whichever
+    way it runs, so that two triangles sharing the edge get values of exactly opposite signs."""
+    swap = (p[:, 0] > q[:, 0]) | ((p[:, 0] == q[:, 0]) & (p[:, 1] > q[:, 1]))
+    low, high = torch.where(swap[:, None], q, p), torch.where(swap[:, None], p, q)
+    value = (high[:, 0] - low[:, 0]) * (r[:, 1] - low[:, 1]) - (high[:, 1] - low[:, 1]) * (r[:, 0] - low[:, 0])
+    return torch.where(swap, -value, value)
+
+
+def _covers(value: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
+    """Inside the edge of a counter-clockwise triangle running along `direction`, a point exactly on it counted as
+    if it stood a hair to the right (+x) and a far smaller hair above (+y)."""
+    return (value > 0) | ((value == 0) & ((direction[:, 1] < 0) | ((direction[:, 1] == 0) & (direction[:, 0] > 0))))
+
+
+def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
+                     ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """points [N, 3] -> (signed distance to the mesh [N], the nearest surface point [N, 3]), float64: outside where
+    the point lies in front of the mean normal of the triangles at the nearest point. By cumesh's BVH on the card
+    (its "watertight" sign is that one), else over every triangle (small meshes)."""
+    if vertices.device.type == "cuda":
+        from cumesh import cuBVH
+
+        bvh = cuBVH(vertices.float(), faces.int())
+
+        def on_card(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            distance, face, weights = bvh.signed_distance(points.float(), return_uvw=True, mode="watertight")
+            return distance.double(), (vertices[faces[face]] * weights.double()[:, :, None]).sum(1)
+
+        return on_card
+    a, b, c = (vertices[faces[:, k]] for k in range(3))
+    normals = torch.cross(b - a, c - a, dim=1)
+    normals = normals / normals.norm(dim=1, keepdim=True).clamp_min(1e-300)
+
+    def every_triangle(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        distances, nearest = [], []
+        for part in points.split(max(1, BRUTE_PAIRS // max(len(faces), 1))):
+            q = closest_on_triangles(part[:, None, :], a[None], b[None], c[None])
+            d = (q - part[:, None, :]).norm(dim=-1)
+            least, best = d.min(1)
+            point = q[torch.arange(len(part), device=part.device), best]
+            around = (d <= least[:, None] * (1 + 1e-9) + 1e-12).double()       # the triangles at the nearest point
+            outside = ((around @ normals) * (part - point)).sum(1) >= 0
+            distances.append(torch.where(outside, least, -least))
+            nearest.append(point)
+        return torch.cat(distances), torch.cat(nearest)
+
+    return every_triangle
+
+
+def closest_on_triangles(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """The point of triangle (a, b, c) nearest to p, broadcast (Ericson, Real-Time Collision Detection 5.1.5)."""
+    ab, ac, ap, bp, cp = b - a, c - a, p - a, p - b, p - c
+    d1, d2 = (ab * ap).sum(-1), (ac * ap).sum(-1)
+    d3, d4 = (ab * bp).sum(-1), (ac * bp).sum(-1)
+    d5, d6 = (ab * cp).sum(-1), (ac * cp).sum(-1)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    total = (va + vb + vc).clamp_min(1e-300)
+    q = a + ab * (vb / total)[..., None] + ac * (vc / total)[..., None]                    # inside the face
+    edge_bc = (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0)
+    t = ((d4 - d3) / ((d4 - d3) + (d5 - d6)).clamp_min(1e-300))[..., None]
+    q = torch.where(edge_bc[..., None], b + (c - b) * t, q)
+    edge_ac = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    t = (d2 / (d2 - d6).clamp_min(1e-300))[..., None]
+    q = torch.where(edge_ac[..., None], a + ac * t, q)
+    edge_ab = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    t = (d1 / (d1 - d3).clamp_min(1e-300))[..., None]
+    q = torch.where(edge_ab[..., None], a + ab * t, q)
+    q = torch.where(((d6 >= 0) & (d5 <= d6))[..., None], c.expand_as(q), q)
+    q = torch.where(((d3 >= 0) & (d4 <= d3))[..., None], b.expand_as(q), q)
+    return torch.where(((d1 <= 0) & (d2 <= 0))[..., None], a.expand_as(q), q)
+
+
+# =====================================================================================================================
+# What the picture shows
+# =====================================================================================================================
+
+def shown(surfaces: tuple[Surface, Surface], grid: Grid) -> torch.Tensor:
+    """How much the picture shows each cell of the weight's grid (WEIGHT_CELL grid cells each way), 0..1: the share
+    of the cell in front of the middle of the first slab its columns pass through - the slab of both shapes
+    together, from where a ray from the viewer enters either to where it leaves them -, averaged over the columns
+    that meet a shape, blurred over SOFT_VOXELS, and FLAT at either end made flat."""
+    enter, leave, there = _first_slab(surfaces)
+    cell, (nx, ny, nz) = WEIGHT_CELL, (s // WEIGHT_CELL for s in grid.size)
+    middle = ((enter + leave) / 2).view(grid.size[0] + 1, grid.size[1] + 1)[:-1, :-1]
+    middle = middle.reshape(nx, cell, ny, cell).permute(0, 2, 1, 3).reshape(nx, ny, cell * cell)
+    there = there.view(grid.size[0] + 1, grid.size[1] + 1)[:-1, :-1]
+    there = there.reshape(nx, cell, ny, cell).permute(0, 2, 1, 3).reshape(nx, ny, cell * cell).double()
+    share = torch.empty(nx, ny, nz, dtype=torch.float64, device=middle.device)
+    for z in range(nz):
+        top = (grid.origin[2] + (z + 1) * cell) * grid.step
+        share[:, :, z] = (((top - middle) / (cell * grid.step)).clamp(0, 1) * there).sum(-1)
+    sigma = SOFT_VOXELS / cell
+    weight = _blurred(share, sigma, (0, 1, 2)) / _blurred(there.sum(-1)[:, :, None], sigma, (0, 1)).clamp_min(1e-9)
+    return ((weight - FLAT) / (1 - 2 * FLAT)).clamp(0, 1).float()
+
+
+def _first_slab(surfaces: tuple[Surface, Surface]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per column, the first slab of the two shapes together: from the front one's entry to the farther exit where
+    their first slabs overlap, else the front one's own."""
+    (enter_a, leave_a, a), (enter_b, leave_b, b) = (s.slab() for s in surfaces)
+    overlap = a & b & (leave_a <= enter_b) & (leave_b <= enter_a)
+    a_front = a & (~b | (enter_a >= enter_b))
+    enter = torch.where(a_front, enter_a, enter_b)
+    leave = torch.where(overlap, torch.minimum(leave_a, leave_b), torch.where(a_front, leave_a, leave_b))
+    return enter, leave, a | b
+
+
+def _blurred(values: torch.Tensor, sigma: float, axes: tuple[int, ...]) -> torch.Tensor:
+    """A Gaussian blur along the axes, zeros beyond the ends."""
+    reach = max(1, math.ceil(3 * sigma))
+    kernel = torch.exp(-0.5 * (torch.arange(-reach, reach + 1, dtype=values.dtype, device=values.device) / sigma) ** 2)
+    kernel = (kernel / kernel.sum()).view(1, 1, -1)
+    for axis in axes:
+        moved = values.movedim(axis, -1)
+        flat = moved.reshape(-1, 1, moved.shape[-1])
+        values = torch.nn.functional.conv1d(flat, kernel, padding=reach).view(moved.shape).movedim(-1, axis)
+    return values
+
+
+def weight_at(weight: torch.Tensor, grid: Grid, places: torch.Tensor) -> torch.Tensor:
+    """The weight's grid read at places [N, 3] in the shapes' frame, trilinear between its cells' centres."""
+    size = torch.tensor(weight.shape, device=places.device)
+    u = (places / grid.step - torch.tensor(grid.origin, dtype=torch.float64, device=places.device)) / WEIGHT_CELL - 0.5
+    low = torch.minimum(u.floor().long().clamp_min(0), size - 2)
+    t = (u - low).clamp(0, 1).float()
+    value = torch.zeros(len(places), device=places.device)
+    for corner in OFFSETS.to(places.device):
+        i = low + corner
+        value += torch.where(corner.bool(), t, 1 - t).prod(1) * weight[i[:, 0], i[:, 1], i[:, 2]]
+    return value
+
+
+# =====================================================================================================================
+# The band and its surface
+# =====================================================================================================================
+
+def band(surfaces: tuple[Surface, Surface], grid: Grid) -> torch.Tensor:
+    """The cells two grid cells wide (their lowest corners [P, 3]) that may hold a point where the blend is zero: one
+    on either surface or between them (the blend of two distances of one sign has that sign). From cells BASE_CELL
+    wide down, each halved where a point within its reach of its corner may be one: a distance changes no faster
+    than the point moves."""
+    refined, given = surfaces
+    device = refined.vertices.device
+    width = BASE_CELL
+    axes = [torch.arange(0, s, width, device=device) for s in grid.size]
+    cells = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+    while True:
+        reach = math.sqrt(3) * width * grid.step
+        a, b = refined.signed(cells)[0], given.signed(cells)[0]
+        cells = cells[((a <= reach) & (b >= -reach)) | ((b <= reach) & (a >= -reach))]
+        if width == 2:
+            return cells
+        width //= 2
+        cells = (cells[:, None, :] + OFFSETS.to(device) * width).reshape(-1, 3)
+
+
+def blend(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, points: torch.Tensor) -> torch.Tensor:
+    """The blended distance at grid points [N, 3]: shown x the refined one + (1 - shown) x the given one, the weight
+    read at the nearest refined surface point."""
+    refined, given = surfaces
+    a, nearest = refined.signed(points)
+    b = given.signed(points)[0]
+    shown_there = weight_at(weight, grid, nearest).double()
+    return (shown_there * a + (1 - shown_there) * b).float()
+
+
+def surface(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, cells: torch.Tensor,
+            parents: int = PARENTS) -> tuple[np.ndarray, np.ndarray]:
+    """Marching cubes over the grid cells of `cells` (two grid cells wide: `band`), `parents` of those at a time: the
+    blend at their corners, the triangles of each, a vertex for each edge crossed. Then again over the cells two wide
+    around every crossed edge that were left out, until none is: a surface open nowhere."""
+    device = cells.device
+    keys, places, triangles = [], [], []
+    done = torch.zeros(0, dtype=torch.long, device=device)
+    pending = torch.unique(grid.key(cells))
+    for _ in range(ROUNDS):
+        done = torch.unique(torch.cat((done, pending)))
+        around = []
+        for part in pending.split(parents):
+            crossed = _cubes(surfaces, weight, grid, grid.point(part), keys, places, triangles)
+            around.append(_around(grid, crossed))
+        pending = torch.unique(torch.cat(around))
+        pending = pending[~_member(pending, done)]
+        if not len(pending):
+            break
+    keys, places = torch.cat(keys), torch.cat(places)
+    unique, where = torch.unique(keys, return_inverse=True)
+    vertices = torch.zeros(len(unique), 3, dtype=torch.float64).index_copy_(0, where, places)
+    faces = torch.searchsorted(unique, torch.cat(triangles))
+    return vertices.numpy(), faces.numpy()
+
+
+def _cubes(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, part: torch.Tensor,
+           keys: list, places: list, triangles: list) -> torch.Tensor:
+    """Marching cubes over the grid cells of the cells two wide `part` [P, 3]: the crossed edges' places (on the CPU)
+    and triangles (three edge keys each: grid key of the edge's lower end x 3 + its axis) appended to the lists; the
+    crossed edges' keys returned."""
+    device = part.device
+    part_keys = grid.key(part)
+    point_keys = torch.unique((part_keys[:, None] + grid.key(LATTICE.to(device))).reshape(-1))
+    values = blend(surfaces, weight, grid, grid.point(point_keys))
+    unit = (part[:, None, :] + OFFSETS.to(device)).reshape(-1, 3)
+    corners = grid.key(torch.tensor(marching.CORNERS, device=device))
+    unit_values = values[torch.searchsorted(point_keys, grid.key(unit)[:, None] + corners)]
+    del values, point_keys, part_keys
+    cell, edge = marching.triangles(unit_values)
+    lower, axis, t = marching.crossings(unit, unit_values, cell.reshape(-1), edge.reshape(-1))
+    edge_keys, which = torch.unique(grid.key(lower) * 3 + axis, return_inverse=True)
+    at = lower.double()
+    at[torch.arange(len(axis), device=device), axis] += t
+    keys.append(edge_keys.cpu())
+    places.append(torch.zeros(len(edge_keys), 3, dtype=torch.float64, device=device)
+                  .index_copy_(0, which, grid.place(at)).cpu())
+    triangles.append(edge_keys[which].view(-1, 3).cpu())
+    return edge_keys
+
+
+def _around(grid: Grid, edge_keys: torch.Tensor) -> torch.Tensor:
+    """The keys of the cells two grid cells wide that hold the four grid cells around each edge (`_cubes`' keys),
+    within the grid."""
+    lower, axis = grid.point(edge_keys // 3), edge_keys % 3
+    step = torch.eye(3, dtype=torch.long, device=lower.device)
+    first, second = step[(axis + 1) % 3], step[(axis + 2) % 3]
+    cells = torch.cat([lower - i * first - j * second for i in (0, 1) for j in (0, 1)])
+    cells = cells - cells % 2
+    inside = ((cells >= 0) & (cells <= torch.tensor(grid.size, device=lower.device) - 2)).all(1)
+    return torch.unique(grid.key(cells[inside]))
+
+
+def _member(keys: torch.Tensor, among: torch.Tensor) -> torch.Tensor:
+    """Whether each key is in the sorted keys `among`."""
+    if not len(among):
+        return torch.zeros(len(keys), dtype=torch.bool, device=keys.device)
+    at = torch.searchsorted(among, keys).clamp_max(len(among) - 1)
+    return among[at] == keys
