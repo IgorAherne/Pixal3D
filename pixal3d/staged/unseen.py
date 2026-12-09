@@ -67,6 +67,7 @@ def kept(given: tuple[np.ndarray, np.ndarray], refined: tuple[np.ndarray, np.nda
     surfaces = Surface(*refined, grid, device), Surface(*given, grid, device)
     weight = shown(surfaces, grid)
     vertices, faces = surface(surfaces, weight, grid, band(surfaces, grid), parents)
+    vertices, faces = own_vertices(surfaces, weight, grid, vertices, faces)
     if not np.isfinite(vertices).all():
         raise RuntimeError(f"{int((~np.isfinite(vertices).all(1)).sum())} of the kept surface's points are not finite")
     return vertices, faces
@@ -125,7 +126,7 @@ class Surface:
         the nearest point."""
         distances, nearest = [], []
         for part in points.split(QUERY_POINTS):
-            distance, point = self.nearest(self.grid.place(part))
+            distance, point, _ = self.nearest(self.grid.place(part))
             votes = torch.zeros(len(part), dtype=torch.long, device=part.device)
             for columns in self.columns:
                 votes += columns.vote(part)
@@ -138,6 +139,18 @@ class Surface:
         """Per grid column along Z: the height where a ray from the viewer (+Z) first crosses the surface, the next
         crossing, and whether there are both."""
         return self.columns[2].first_two()
+
+    def corners(self, places: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The mesh's own vertices welded by place (a GLB repeats them along its seams) [W, 3], and for each of
+        `places` [N, 3] the nearest corner of its nearest triangle, as a row of them [N]."""
+        welded, where = torch.unique(self.vertices, dim=0, return_inverse=True)
+        found = []
+        for part in places.split(QUERY_POINTS):
+            face = self.nearest(part)[2]
+            ends = where[self.faces[face]]                                      # [n, 3] welded corners
+            gap = (welded[ends] - part[:, None, :]).norm(dim=-1)
+            found.append(ends.gather(1, gap.argmin(1, keepdim=True))[:, 0])
+        return welded, torch.cat(found) if found else torch.zeros(0, dtype=torch.long, device=places.device)
 
 
 class Columns:
@@ -248,8 +261,9 @@ def _covers(value: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
 
 
 def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
-                     ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """points [N, 3] -> (signed distance to the mesh [N], the nearest surface point [N, 3]), float64: outside where
+                     ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """points [N, 3] -> (signed distance to the mesh [N], the nearest surface point [N, 3], float64; its triangle
+    [N]): outside where
     the point lies in front of the mean normal of the triangles at the nearest point (Surface.signed takes that sign
     only where the axes' parities are tied). By cumesh's BVH on the card (its "watertight" sign is that one),
     else over every triangle (small meshes)."""
@@ -258,17 +272,17 @@ def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
 
         bvh = cuBVH(vertices.float(), faces.int())
 
-        def on_card(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def on_card(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             distance, face, weights = bvh.signed_distance(points.float(), return_uvw=True, mode="watertight")
-            return distance.double(), on_faces(points, vertices, faces, face, weights)
+            return distance.double(), on_faces(points, vertices, faces, face, weights), face
 
         return on_card
     a, b, c = (vertices[faces[:, k]] for k in range(3))
     normals = torch.cross(b - a, c - a, dim=1)
     normals = normals / normals.norm(dim=1, keepdim=True).clamp_min(1e-300)
 
-    def every_triangle(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        distances, nearest = [], []
+    def every_triangle(points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        distances, nearest, found = [], [], []
         for part in points.split(max(1, BRUTE_PAIRS // max(len(faces), 1))):
             q = closest_on_triangles(part[:, None, :], a[None], b[None], c[None])
             d = (q - part[:, None, :]).norm(dim=-1)
@@ -278,7 +292,8 @@ def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
             outside = ((around @ normals) * (part - point)).sum(1) >= 0
             distances.append(torch.where(outside, least, -least))
             nearest.append(point)
-        return torch.cat(distances), torch.cat(nearest)
+            found.append(best)
+        return torch.cat(distances), torch.cat(nearest), torch.cat(found)
 
     return every_triangle
 
@@ -513,3 +528,72 @@ def _member(keys: torch.Tensor, among: torch.Tensor) -> torch.Tensor:
         return torch.zeros(len(keys), dtype=torch.bool, device=keys.device)
     at = torch.searchsorted(among, keys).clamp_max(len(among) - 1)
     return among[at] == keys
+
+
+# =====================================================================================================================
+# Each surface's own vertices where the kept one is wholly that surface
+# =====================================================================================================================
+
+def own_vertices(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, vertices: np.ndarray,
+                 faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The kept surface with, where it is wholly one surface's (shown 1 or 0 in its cell of the weight's grid and in
+    every cell beside it), that surface's own vertices: each vertex there merged onto the nearest corner of its
+    nearest triangle of that surface, the triangles that collapse dropped, those left over one corner triple kept as
+    many times as their orientations do not cancel. So that side comes out as the surface's own vertices and, mostly,
+    its own triangles at its own density - the marching cubes' fine triangles there would have the reductions after
+    this choose other vertices than its own - and it stays closed: merging vertices and dropping what collapses or
+    cancels takes no edge out of a pair. A vertex whose triangle would turn over is not merged."""
+    device = weight.device
+    points = torch.as_tensor(vertices, dtype=torch.float64, device=device)
+    rows = torch.as_tensor(faces, dtype=torch.long, device=device)
+    widest = torch.nn.functional.max_pool3d
+    wholly = (widest(1 - weight[None, None], 3, 1, 1)[0, 0] == 0,            # (surfaces' order: refined, given)
+              widest(weight[None, None], 3, 1, 1)[0, 0] == 0)
+    places, target, base = [points], torch.arange(len(points), device=device), len(points)
+    for own, region in zip(surfaces, wholly):
+        chosen = (weight_at(region.float(), grid, points) >= 1 - 1e-6).nonzero().squeeze(1)
+        welded, corner = own.corners(points[chosen])
+        target[chosen] = corner + base
+        places.append(welded)
+        base += len(welded)
+    places = torch.cat(places)
+    touched = (target[rows] != rows).any(1)
+    near, rows = rows[touched], rows[~touched]          # the triangles a merge reaches, and the rest as they are
+    before = _normals(points, near)
+    lying = before.abs().sum(1) > 0                     # (a triangle of no area has no side to turn)
+    for _ in range(FLIP_ROUNDS):
+        mapped = target[near]
+        live = (mapped[:, 0] != mapped[:, 1]) & (mapped[:, 1] != mapped[:, 2]) & (mapped[:, 2] != mapped[:, 0])
+        turned = live & lying & ((_normals(places, mapped) * before).sum(1) <= 0)
+        if not turned.any():
+            break
+        stay = near[turned].reshape(-1)
+        target[stay] = stay
+    else:
+        raise RuntimeError(f"triangles of the kept surface still turn over after {FLIP_ROUNDS} rounds")
+    used, rows = torch.unique(torch.cat((rows, _netted(mapped[live]))), return_inverse=True)
+    return places[used].cpu().numpy(), rows.cpu().numpy()
+
+
+# Rounds of vertices kept back from merging where a triangle would turn over: holding one back can turn its
+# neighbours', so it spreads a ring a round; an Ork's given side settles in 110 rounds (1.7 s on an 8 GB card).
+FLIP_ROUNDS = 1024
+
+
+def _normals(places: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    a, b, c = (places[rows[:, k]] for k in range(3))
+    return torch.cross(b - a, c - a, dim=1)
+
+
+def _netted(rows: torch.Tensor) -> torch.Tensor:
+    """Triangles [T, 3] over one corner triple kept once per orientation left once opposite ones cancel."""
+    ordered, order = rows.sort(1)
+    flips = (order[:, 0] > order[:, 1]).long() + (order[:, 1] > order[:, 2]).long() + (order[:, 0] > order[:, 2]).long()
+    sign = 1 - 2 * (flips % 2)                          # +1: the triangle runs as its sorted triple does
+    triples, group = torch.unique(ordered, dim=0, return_inverse=True)
+    net = torch.zeros(len(triples), dtype=torch.long, device=rows.device).index_add_(0, group, sign)
+    times = net.abs()
+    kept = torch.repeat_interleave(triples, times, dim=0)
+    backwards = torch.repeat_interleave(net < 0, times)
+    kept[backwards] = kept[backwards][:, [0, 2, 1]]
+    return kept
