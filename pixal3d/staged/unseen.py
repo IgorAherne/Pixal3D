@@ -6,10 +6,12 @@ picture shows it and the given shape's surface everywhere else, as one closed su
 
     the frame     the picture's: its viewer at +Z (the refiner's own frame; the shapes turned half round where the
                   picture showed the back), on the grid of the request's resolution (`Grid`)
-    distances     both surfaces as signed distances at the grid's points (`Surface`), from the nearest triangle and the
-                  normals around the nearest point (outside where it lies in front of them): by the card's BVH
-                  (cumesh), or over every triangle where there is no card (small shapes: the engine's checks). Local,
-                  so a given shape with holes or with overlapping parts gets a sign that is wrong only near them
+    distances     both surfaces as signed distances at the grid's points (`Surface`): the distance to the nearest
+                  triangle, by the card's BVH (cumesh) or over every triangle where there is no card (small shapes: the
+                  engine's checks); the sign from the parity of the surface's crossings above the point in its grid
+                  column, exact for a closed surface whatever way its triangles face, and in a column the surface
+                  crosses an odd number of times (through a hole: given shapes have them) from the normals at the
+                  nearest point
     shown         how much the picture shows a place (`shown`): the front half of the first slab of the shapes the
                   viewer's ray passes through, blurred over SOFT_VOXELS - 1 on the side the picture shows, 0 on the far
                   side and behind whatever stands in front of it, a soft change at the sides and along outlines
@@ -41,9 +43,9 @@ WEIGHT_CELL = 8             # grid cells a cell of the weight's grid spans each 
 FLAT = 0.02                 # a blurred weight within FLAT of 0 or 1 is 0 or 1: the change ends where the blur does
 BASE_CELL = 32              # grid cells the band's search starts from each way (the grid's size is a multiple)
 MARGIN = 4                  # grid cells around both shapes' box
-QUERY_POINTS = 1 << 22      # points a distance query takes at a time
+QUERY_POINTS = 1 << 21      # points a distance query takes at a time (~150 bytes each on the card)
 BRUTE_PAIRS = 1 << 22       # point-triangle pairs a time where the distances are found without a card
-CANDIDATES = 1 << 22        # triangle-column pairs a time of the columns' rasterization
+CANDIDATES = 1 << 21        # triangle-column pairs a time of the columns' rasterization (~200 bytes each)
 PARENTS = 1 << 18           # cells of the band (two grid cells wide) the surface is made of at a time
 ROUNDS = 64                 # rounds of cells added around crossed edges at most (one or two where the signs hold)
 
@@ -91,6 +93,10 @@ class Grid:
         """One integer per grid point [N, 3], rising with x, then y, then z."""
         return (points[:, 0] * (self.size[1] + 1) + points[:, 1]) * (self.size[2] + 1) + points[:, 2]
 
+    def column(self, points: torch.Tensor) -> torch.Tensor:
+        """The grid column (x, y) of grid points [N, 3]."""
+        return points[:, 0] * (self.size[1] + 1) + points[:, 1]
+
     def point(self, keys: torch.Tensor) -> torch.Tensor:
         """The grid points [N, 3] of keys (`key`'s inverse)."""
         ny, nz = self.size[1] + 1, self.size[2] + 1
@@ -117,9 +123,20 @@ class Surface:
         self.first = torch.searchsorted(self.keys, torch.arange(columns + 1, device=device).double() * self.span)
 
     def signed(self, points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The signed distances of grid points [N, 3] (float64) and the nearest surface points [N, 3]."""
-        found = [self.nearest(self.grid.place(part)) for part in points.split(QUERY_POINTS)]
-        return torch.cat([d for d, _ in found]), torch.cat([p for _, p in found])
+        """The signed distances of grid points [N, 3] (float64) and the nearest surface points [N, 3]: inside where
+        the point's column crosses the surface an odd number of times above it, where the column crosses it an even
+        number of times in all; where it does not (it passes through a hole), by the normals at the nearest point."""
+        distances, nearest = [], []
+        for part in points.split(QUERY_POINTS):
+            distance, point = self.nearest(self.grid.place(part))
+            column = self.grid.column(part)
+            height = self.grid.place(part)[:, 2] - self.bottom
+            count = self.first[column + 1] - self.first[column]
+            below = torch.searchsorted(self.keys, column.double() * self.span + height) - self.first[column]
+            inside = torch.where(count % 2 == 0, (count - below) % 2 == 1, distance < 0)
+            distances.append(torch.where(inside, -distance.abs(), distance.abs()))
+            nearest.append(point)
+        return torch.cat(distances), torch.cat(nearest)
 
     def slab(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per grid column: the height where a ray from the viewer (+Z) first crosses the surface, the next crossing,
@@ -196,8 +213,9 @@ def _covers(value: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
 def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
                      ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """points [N, 3] -> (signed distance to the mesh [N], the nearest surface point [N, 3]), float64: outside where
-    the point lies in front of the mean normal of the triangles at the nearest point. By cumesh's BVH on the card
-    (its "watertight" sign is that one), else over every triangle (small meshes)."""
+    the point lies in front of the mean normal of the triangles at the nearest point (Surface.signed takes that sign
+    only where the columns' parity cannot be had). By cumesh's BVH on the card (its "watertight" sign is that one),
+    else over every triangle (small meshes)."""
     if vertices.device.type == "cuda":
         from cumesh import cuBVH
 
