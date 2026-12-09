@@ -116,7 +116,7 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
     cuda = torch.device(ctx.device).type == "cuda"
     room = card_room_mib(ctx)
     tries = list(KEEP_TRIES)
-    if room is not None and keep_mib(len(faces) + len(shape[1])) > room:
+    if room is not None and keep_mib(len(faces) + len(shape[1])) > room / 1.1:      # (the shape encoder's margin)
         tries.remove("beside")
     made, noted = None, {}
     for attempt in tries:
@@ -130,7 +130,7 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
         elif attempt == "alone":
             room = card_room_mib(ctx)
             fits = len(faces) if room is None else \
-                int((room - KEEP_FIXED_MIB) * 2**20 / KEEP_BYTES_PER_FACE) - len(shape[1])
+                int((room / 1.1 - KEEP_FIXED_MIB) * 2**20 / KEEP_BYTES_PER_FACE) - len(shape[1])
             if fits < len(faces):
                 attempt = "reduced"
                 refined = simplified(vertices, faces, max(target, fits), ctx.device)
