@@ -8,10 +8,10 @@ picture shows it and the given shape's surface everywhere else, as one closed su
                   picture showed the back), on the grid of the request's resolution (`Grid`)
     distances     both surfaces as signed distances at the grid's points (`Surface`): the distance to the nearest
                   triangle, by the card's BVH (cumesh) or over every triangle where there is no card (small shapes: the
-                  engine's checks); the sign from the parity of the surface's crossings above the point in its grid
-                  column, exact for a closed surface whatever way its triangles face, and in a column the surface
-                  crosses an odd number of times (through a hole: given shapes have them) from the normals at the
-                  nearest point
+                  engine's checks); the sign from the parity of the surface's crossings beyond the point in its grid
+                  column, exact for a closed surface whatever way its triangles face, voted by the three axes (given
+                  shapes have holes: a column through one, or through two, has a wrong count), and from the normals at
+                  the nearest point where the vote is tied
     shown         how much the picture shows a place (`shown`): the front half of the first slab of the shapes the
                   viewer's ray passes through, blurred over SOFT_VOXELS - 1 on the side the picture shows, 0 on the far
                   side and behind whatever stands in front of it, a soft change at the sides and along outlines
@@ -93,10 +93,6 @@ class Grid:
         """One integer per grid point [N, 3], rising with x, then y, then z."""
         return (points[:, 0] * (self.size[1] + 1) + points[:, 1]) * (self.size[2] + 1) + points[:, 2]
 
-    def column(self, points: torch.Tensor) -> torch.Tensor:
-        """The grid column (x, y) of grid points [N, 3]."""
-        return points[:, 0] * (self.size[1] + 1) + points[:, 1]
-
     def point(self, keys: torch.Tensor) -> torch.Tensor:
         """The grid points [N, 3] of keys (`key`'s inverse)."""
         ny, nz = self.size[1] + 1, self.size[2] + 1
@@ -109,64 +105,91 @@ class Grid:
 
 class Surface:
     """A mesh's signed distances at grid points (outside above zero, in the shapes' units), and its crossings of the
-    grid's columns along Z."""
+    grid's columns along each axis."""
 
     def __init__(self, vertices: np.ndarray, faces: np.ndarray, grid: Grid, device: str):
         self.grid = grid
         self.vertices = torch.as_tensor(np.asarray(vertices), dtype=torch.float64, device=device)
         self.faces = torch.as_tensor(np.asarray(faces), dtype=torch.long, device=device)
         self.nearest = signed_distances(self.vertices, self.faces)
-        self.bottom = (grid.origin[2] - 1) * grid.step                  # below every crossing ...
-        self.span = (grid.size[2] + 2) * grid.step                      # ... and a column's height above it
-        self.keys = column_crossings(self.vertices, self.faces, grid, self.bottom, self.span)
-        columns = (grid.size[0] + 1) * (grid.size[1] + 1)
-        self.first = torch.searchsorted(self.keys, torch.arange(columns + 1, device=device).double() * self.span)
+        self.columns = [Columns(self.vertices, self.faces, grid, axis) for axis in range(3)]
 
     def signed(self, points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The signed distances of grid points [N, 3] (float64) and the nearest surface points [N, 3]: inside where
-        the point's column crosses the surface an odd number of times above it, where the column crosses it an even
-        number of times in all; where it does not (it passes through a hole), by the normals at the nearest point."""
+        """The signed distances of grid points [N, 3] (float64) and the nearest surface points [N, 3]. Inside or not
+        by the parity of the surface's crossings beyond the point along each axis, the majority of the axes whose
+        column crosses the surface an even number of times in all (one crossed an odd number of times passes
+        through a hole, and two holes in one column make an even count wrong); without a majority, by the normals at
+        the nearest point."""
         distances, nearest = [], []
         for part in points.split(QUERY_POINTS):
             distance, point = self.nearest(self.grid.place(part))
-            column = self.grid.column(part)
-            height = self.grid.place(part)[:, 2] - self.bottom
-            count = self.first[column + 1] - self.first[column]
-            below = torch.searchsorted(self.keys, column.double() * self.span + height) - self.first[column]
-            inside = torch.where(count % 2 == 0, (count - below) % 2 == 1, distance < 0)
+            votes = torch.zeros(len(part), dtype=torch.long, device=part.device)
+            for columns in self.columns:
+                votes += columns.vote(part)
+            inside = torch.where(votes == 0, distance < 0, votes > 0)
             distances.append(torch.where(inside, -distance.abs(), distance.abs()))
             nearest.append(point)
         return torch.cat(distances), torch.cat(nearest)
 
     def slab(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Per grid column: the height where a ray from the viewer (+Z) first crosses the surface, the next crossing,
-        and whether there are both."""
+        """Per grid column along Z: the height where a ray from the viewer (+Z) first crosses the surface, the next
+        crossing, and whether there are both."""
+        return self.columns[2].first_two()
+
+
+class Columns:
+    """A mesh's crossings of the grid's columns along one axis, sorted, as column x span + (height - bottom)
+    (float64); a column of grid points is numbered by its two other coordinates, in rising order of axes."""
+
+    def __init__(self, vertices: torch.Tensor, faces: torch.Tensor, grid: Grid, axis: int):
+        self.grid, self.axis = grid, axis
+        self.across = [a for a in range(3) if a != axis]
+        self.bottom = (grid.origin[axis] - 1) * grid.step               # below every crossing ...
+        self.span = (grid.size[axis] + 2) * grid.step                   # ... and a column's height above it
+        self.keys = column_crossings(vertices, faces, grid, self.across, axis, self.bottom, self.span)
+        count = (grid.size[self.across[0]] + 1) * (grid.size[self.across[1]] + 1)
+        self.first = torch.searchsorted(self.keys, torch.arange(count + 1, device=vertices.device).double() * self.span)
+
+    def vote(self, points: torch.Tensor) -> torch.Tensor:
+        """+1 where grid points [N, 3] lie inside by this axis's parity, -1 outside, 0 where their column crosses
+        the surface an odd number of times."""
+        u, v = self.across
+        column = points[:, u] * (self.grid.size[v] + 1) + points[:, v]
+        height = self.grid.place(points)[:, self.axis] - self.bottom
+        count = self.first[column + 1] - self.first[column]
+        below = torch.searchsorted(self.keys, column.double() * self.span + height) - self.first[column]
+        vote = torch.where((count - below) % 2 == 1, 1, -1)
+        return torch.where(count % 2 == 0, vote, 0)
+
+    def first_two(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per column: the highest crossing, the next one down, and whether there are both."""
         count = self.first[1:] - self.first[:-1]
         there = count >= 2
         if not len(self.keys):
-            return torch.zeros_like(count, dtype=torch.float64), torch.zeros_like(count, dtype=torch.float64), there
+            nothing = torch.zeros_like(count, dtype=torch.float64)
+            return nothing, nothing, there
         heights = self.keys - torch.repeat_interleave(
             torch.arange(len(count), device=count.device).double() * self.span, count) + self.bottom
         last = (self.first[1:] - 1).clamp(0, len(heights) - 1)
-        enter = torch.where(there, heights[last], 0.0)
-        leave = torch.where(there, heights[(last - 1).clamp_min(0)], 0.0)
-        return enter, leave, there
+        return (torch.where(there, heights[last], 0.0), torch.where(there, heights[(last - 1).clamp_min(0)], 0.0),
+                there)
 
 
-def column_crossings(vertices: torch.Tensor, faces: torch.Tensor, grid: Grid, bottom: float, span: float
-                     ) -> torch.Tensor:
-    """The mesh's crossings of the grid's columns along Z, sorted, as column x span + (height - bottom) (float64).
-    A column through an edge or a corner that several triangles share crosses one of them: the edge test breaks ties
-    as if the column stood a hair to the right and above (the rasterizers' top-left rule), on edge values every
-    triangle sharing the edge computes alike."""
+def column_crossings(vertices: torch.Tensor, faces: torch.Tensor, grid: Grid, across: list[int], axis: int,
+                     bottom: float, span: float) -> torch.Tensor:
+    """The mesh's crossings of the grid's columns along `axis` (columns numbered by their coordinates on `across`),
+    sorted, as column x span + (height - bottom) (float64). A column through an edge or a corner that several
+    triangles share crosses one of them: the edge test breaks ties as if the column stood a hair to one side, on
+    edge values every triangle sharing the edge computes alike (the rasterizers' top-left rule)."""
     device = vertices.device
-    xy = vertices[:, :2] / grid.step - torch.tensor(grid.origin[:2], dtype=torch.float64, device=device)
-    a, b, c = (xy[faces[:, k]] for k in range(3))
-    za, zb, zc = (vertices[faces[:, k], 2] for k in range(3))
+    origin = torch.tensor([grid.origin[a] for a in across], dtype=torch.float64, device=device)
+    flat = vertices[:, across] / grid.step - origin
+    a, b, c = (flat[faces[:, k]] for k in range(3))
+    za, zb, zc = (vertices[faces[:, k], axis] for k in range(3))
     area = _edge(a, b, c)
     low = torch.ceil(torch.minimum(torch.minimum(a, b), c)).clamp_min(0).long()
     high = torch.minimum(torch.floor(torch.maximum(torch.maximum(a, b), c)).long(),
-                         torch.tensor(grid.size[:2], device=device))
+                         torch.tensor([grid.size[a] for a in across], device=device))
     size = (high - low + 1).clamp_min(0)
     size[area == 0] = 0                 # seen edge-on: no column crosses it
     count = size.prod(1)
@@ -189,7 +212,7 @@ def column_crossings(vertices: torch.Tensor, faces: torch.Tensor, grid: Grid, bo
                    & _covers(turn * e_ca, turn[:, None] * (pa - pc)))
             o = owner[hit]
             height = (e_bc[hit] * za[o] + e_ca[hit] * zb[o] + e_ab[hit] * zc[o]) / area[o]
-            index = column[hit, 0] * (grid.size[1] + 1) + column[hit, 1]
+            index = column[hit, 0] * (grid.size[across[1]] + 1) + column[hit, 1]
             keys.append(index.double() * span + (height - bottom))
         start = stop
     return torch.sort(torch.cat(keys) if keys else torch.zeros(0, dtype=torch.float64, device=device)).values
@@ -206,7 +229,7 @@ def _edge(p: torch.Tensor, q: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
 
 def _covers(value: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     """Inside the edge of a counter-clockwise triangle running along `direction`, a point exactly on it counted as
-    if it stood a hair to the right (+x) and a far smaller hair above (+y)."""
+    if it stood a hair further along the first coordinate and a far smaller hair along the second."""
     return (value > 0) | ((value == 0) & ((direction[:, 1] < 0) | ((direction[:, 1] == 0) & (direction[:, 0] > 0))))
 
 
@@ -214,7 +237,7 @@ def signed_distances(vertices: torch.Tensor, faces: torch.Tensor
                      ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """points [N, 3] -> (signed distance to the mesh [N], the nearest surface point [N, 3]), float64: outside where
     the point lies in front of the mean normal of the triangles at the nearest point (Surface.signed takes that sign
-    only where the columns' parity cannot be had). By cumesh's BVH on the card (its "watertight" sign is that one),
+    only where the axes' parities are tied). By cumesh's BVH on the card (its "watertight" sign is that one),
     else over every triangle (small meshes)."""
     if vertices.device.type == "cuda":
         from cumesh import cuBVH
@@ -382,6 +405,8 @@ def surface(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid,
         pending = pending[~_member(pending, done)]
         if not len(pending):
             break
+    else:
+        raise RuntimeError(f"the kept surface is still open after {ROUNDS} rounds ({len(pending):,} cells left)")
     keys, places = torch.cat(keys), torch.cat(places)
     unique, where = torch.unique(keys, return_inverse=True)
     vertices = torch.zeros(len(unique), 3, dtype=torch.float64).index_copy_(0, where, places)
@@ -415,15 +440,16 @@ def _cubes(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, 
 
 
 def _around(grid: Grid, edge_keys: torch.Tensor) -> torch.Tensor:
-    """The keys of the cells two grid cells wide that hold the four grid cells around each edge (`_cubes`' keys),
-    within the grid."""
+    """The keys of the cells two grid cells wide that hold the four grid cells around each edge (`_cubes`' keys).
+    A surface that reaches the grid's edge could not be closed: an error."""
     lower, axis = grid.point(edge_keys // 3), edge_keys % 3
     step = torch.eye(3, dtype=torch.long, device=lower.device)
     first, second = step[(axis + 1) % 3], step[(axis + 2) % 3]
     cells = torch.cat([lower - i * first - j * second for i in (0, 1) for j in (0, 1)])
     cells = cells - cells % 2
-    inside = ((cells >= 0) & (cells <= torch.tensor(grid.size, device=lower.device) - 2)).all(1)
-    return torch.unique(grid.key(cells[inside]))
+    if not ((cells >= 0) & (cells <= torch.tensor(grid.size, device=lower.device) - 2)).all():
+        raise RuntimeError("the kept surface reaches the edge of its grid")
+    return torch.unique(grid.key(cells))
 
 
 def _member(keys: torch.Tensor, among: torch.Tensor) -> torch.Tensor:
