@@ -161,6 +161,17 @@ class Columns:
         vote = torch.where((count - below) % 2 == 1, 1, -1)
         return torch.where(count % 2 == 0, vote, 0)
 
+    def crossing(self, lower: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """For the grid edges along this axis from grid points `lower` [K, 3]: where the surface first crosses each,
+        as a fraction of a cell (float64), and whether it crosses it exactly once."""
+        u, v = self.across
+        column = (lower[:, u] * (self.grid.size[v] + 1) + lower[:, v]).double() * self.span
+        start = column + self.grid.place(lower)[:, self.axis] - self.bottom
+        found = torch.searchsorted(self.keys, start)
+        count = torch.searchsorted(self.keys, start + self.grid.step) - found
+        at = self.keys[found.clamp_max(max(len(self.keys) - 1, 0))] if len(self.keys) else start
+        return ((at - start) / self.grid.step).clamp(0, 1), count == 1
+
     def first_two(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per column: the highest crossing, the next one down, and whether there are both."""
         count = self.first[1:] - self.first[:-1]
@@ -376,14 +387,15 @@ def band(surfaces: tuple[Surface, Surface], grid: Grid) -> torch.Tensor:
         cells = (cells[:, None, :] + OFFSETS.to(device) * width).reshape(-1, 3)
 
 
-def blend(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, points: torch.Tensor) -> torch.Tensor:
-    """The blended distance at grid points [N, 3]: shown x the refined one + (1 - shown) x the given one, the weight
-    read at the nearest refined surface point."""
+def blend(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, points: torch.Tensor
+          ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The blended distance at grid points [N, 3] - shown x the refined one + (1 - shown) x the given one - and the
+    weight `shown`, read at the nearest refined surface point."""
     refined, given = surfaces
     a, nearest = refined.signed(points)
     b = given.signed(points)[0]
-    shown_there = weight_at(weight, grid, nearest).double()
-    return (shown_there * a + (1 - shown_there) * b).float()
+    shown_there = weight_at(weight, grid, nearest)
+    return (shown_there.double() * a + (1 - shown_there.double()) * b).float(), shown_there
 
 
 def surface(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, cells: torch.Tensor,
@@ -422,21 +434,47 @@ def _cubes(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, 
     device = part.device
     part_keys = grid.key(part)
     point_keys = torch.unique((part_keys[:, None] + grid.key(LATTICE.to(device))).reshape(-1))
-    values = blend(surfaces, weight, grid, grid.point(point_keys))
+    values, shown_there = blend(surfaces, weight, grid, grid.point(point_keys))
     unit = (part[:, None, :] + OFFSETS.to(device)).reshape(-1, 3)
     corners = grid.key(torch.tensor(marching.CORNERS, device=device))
     unit_values = values[torch.searchsorted(point_keys, grid.key(unit)[:, None] + corners)]
-    del values, point_keys, part_keys
+    del values, part_keys
     cell, edge = marching.triangles(unit_values)
     lower, axis, t = marching.crossings(unit, unit_values, cell.reshape(-1), edge.reshape(-1))
+    del unit, unit_values, cell, edge
     edge_keys, which = torch.unique(grid.key(lower) * 3 + axis, return_inverse=True)
+    first = torch.empty(len(edge_keys), dtype=torch.long, device=device).scatter_(
+        0, which, torch.arange(len(which), device=device))
+    lower, axis, t = lower[first], axis[first], _exactly(surfaces, grid, point_keys, shown_there, lower[first],
+                                                          axis[first], t[first])
     at = lower.double()
     at[torch.arange(len(axis), device=device), axis] += t
     keys.append(edge_keys.cpu())
-    places.append(torch.zeros(len(edge_keys), 3, dtype=torch.float64, device=device)
-                  .index_copy_(0, which, grid.place(at)).cpu())
+    places.append(grid.place(at).cpu())
     triangles.append(edge_keys[which].view(-1, 3).cpu())
     return edge_keys
+
+
+def _exactly(surfaces: tuple[Surface, Surface], grid: Grid, point_keys: torch.Tensor, shown_there: torch.Tensor,
+             lower: torch.Tensor, axis: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """Where along its edge (lower end [K, 3], axis [K]) each vertex lies, as a fraction of a cell, from where the
+    surfaces themselves cross the edge (their columns' crossings say where, exactly): the refined surface's crossing
+    where the edge is wholly shown, the given one's where it is wholly unseen, the two weighed by how much it is shown
+    where both cross it once; elsewhere `t`, marching cubes' guess between the blend's values."""
+    step = torch.eye(3, dtype=torch.long, device=lower.device)[axis]
+    shown = sum(shown_there[torch.searchsorted(point_keys, grid.key(lower + offset))].double()
+                for offset in (0, step)) / 2
+    crossings = []
+    for surface in surfaces:
+        at, once = torch.zeros_like(t), torch.zeros_like(t, dtype=torch.bool)
+        for along, columns in enumerate(surface.columns):
+            chosen = (axis == along).nonzero().squeeze(1)
+            at[chosen], once[chosen] = columns.crossing(lower[chosen])
+        crossings.append((at, once))
+    (refined, refined_once), (given, given_once) = crossings
+    t = torch.where(refined_once & given_once, shown * refined + (1 - shown) * given, t)
+    t = torch.where(refined_once & (shown == 1), refined, t)
+    return torch.where(given_once & (shown == 0), given, t)
 
 
 def _around(grid: Grid, edge_keys: torch.Tensor) -> torch.Tensor:
