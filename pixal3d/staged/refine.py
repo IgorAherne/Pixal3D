@@ -71,16 +71,41 @@ def _parts() -> Any:
     return parts
 
 
-KEEP_TRIES = {"beside": "beside the refiner's network", "alone": "with the refiner's network let go"}
+# The keep step's card memory (unseen.kept, its BVHs included): a part that goes with the grid and the band, and a part
+# that goes with the faces of both meshes (BVH, columns, the meshes on the card). Measured on an 8 GB card: 2,124 MiB with
+# a 0.3 M-face refined mesh and 5,376 MiB with the refiner's own 20 M faces, beside a 0.3 M-face given shape.
+KEEP_FIXED_MIB = 2100
+KEEP_BYTES_PER_FACE = 175
+KEEP_TRIES = {"beside": "beside the refiner's network", "alone": "with the refiner's network let go",
+              "reduced": "from the refiner's mesh reduced first, with its network let go"}
+
+
+def keep_mib(faces: int) -> float:
+    """The keep step's foreseen card peak for meshes of `faces` faces together."""
+    return KEEP_FIXED_MIB + KEEP_BYTES_PER_FACE * faces / 2**20
+
+
+def card_room_mib(ctx: Any) -> float | None:
+    """MiB the card can give a step now: what the cap in force leaves PyTorch, and what the device has free beside
+    PyTorch's cached blocks (cumesh's BVH takes the device's memory outside the cap); None off the card."""
+    device = torch.device(ctx.device)
+    if device.type != "cuda":
+        return None
+    free, _ = torch.cuda.mem_get_info(device)
+    room = (free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)) / 2**20
+    cap = ctx.loader.stats().get("cap_mib")
+    return min(room, cap - torch.cuda.memory_allocated(device) / 2**20) if cap else room
 
 
 def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, target: int, turned: bool,
                 network: str | None) -> tuple[np.ndarray, np.ndarray]:
-    """The refiner's mesh (reduced to `target` faces first) with the given shape's surface where the picture does not
-    show it (unseen.kept), in the picture's frame: made beside the refiner's network, else once more with the network
-    and PyTorch's cached blocks let go and in smaller parts. The refinement is never lost to it: where it cannot be
-    made (the card's memory, or any error) the refiner's mesh goes on as it came, and the prop's notes and the log
-    say why (notes "keep_unseen")."""
+    """The refiner's mesh with the given shape's surface where the picture does not show it (unseen.kept), in the
+    picture's frame. Made from the refiner's mesh as it came - reduced first it would be reduced twice, and its
+    finest relief goes -: beside the refiner's network where the card has room for it (keep_mib), else with the
+    network let go; where even that is short, or the card runs out all the same, from the mesh reduced first, to what
+    fits and at least to `target` faces, in smaller parts. The refinement is never lost to it: where it cannot be made
+    (the card's memory, or any error) the refiner's mesh goes on as it came, and the prop's notes and the log say why
+    (notes "keep_unseen")."""
     from .runner import classify, describe
     from .types import Cancelled
 
@@ -88,26 +113,43 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
     given = ctx.store.get_large(prop.id, GIVEN)
     shape = given["vertices"].double().numpy()
     shape = (half_turn(shape) if turned else shape, given["faces"].long().numpy())
-    refined = simplified(vertices, faces, target, ctx.device)
     cuda = torch.device(ctx.device).type == "cuda"
+    room = card_room_mib(ctx)
+    tries = list(KEEP_TRIES)
+    if room is not None and keep_mib(len(faces) + len(shape[1])) > room:
+        tries.remove("beside")
     made, noted = None, {}
-    for attempt in KEEP_TRIES:
+    for attempt in tries:
         if attempt != "beside" and network is not None and network in ctx.loader.loaded():
             ctx.loader.drop(network)
         if cuda:
             torch.cuda.empty_cache()
+        last, refined = attempt == tries[-1], (vertices, faces)
+        if attempt == "reduced":
+            refined = simplified(vertices, faces, target, ctx.device)
+        elif attempt == "alone":
+            room = card_room_mib(ctx)
+            fits = len(faces) if room is None else \
+                int((room - KEEP_FIXED_MIB) * 2**20 / KEEP_BYTES_PER_FACE) - len(shape[1])
+            if fits < len(faces):
+                attempt = "reduced"
+                refined = simplified(vertices, faces, max(target, fits), ctx.device)
         try:
             with torch.inference_mode():
                 made = unseen.kept(shape, refined, int(prop.req.resolution), ctx.device,
-                                   unseen.PARENTS if attempt == "beside" else unseen.PARENTS // 4)
+                                   unseen.PARENTS // 4 if attempt == "reduced" else unseen.PARENTS)
             break
         except Cancelled:
             raise
         except Exception as error:  # noqa: BLE001 - whatever it was, the refinement itself is finished
             kind = classify(error)
             noted = {"kept": False, "by": "card" if kind == "oom" else kind, "error": describe(error)[:300]}
-            if kind != "oom":
+            if kind != "oom" or last:
                 break
+        finally:
+            del refined
+    if cuda:
+        torch.cuda.empty_cache()        # the step's BVHs and tables: the reduction and the texture come next
     seconds = round(time.perf_counter() - began, 1)
     notes = ctx.store.get_small(prop.id, "notes")
     if made is None:
