@@ -71,7 +71,7 @@ def _parts() -> Any:
     return parts
 
 
-KEEP_TRIES = ("beside", "alone")
+KEEP_TRIES = {"beside": "beside the refiner's network", "alone": "with the refiner's network let go"}
 
 
 def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, target: int, turned: bool,
@@ -115,9 +115,10 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
         print(f"[REFINE] {prop.id}: what the picture does not show could not be kept ({noted['error']}); the "
               f"refined surface is handed over everywhere ({seconds} s)", flush=True)
         return vertices, faces
-    ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {"kept": True, "seconds": seconds}})
-    print(f"[REFINE] {prop.id}: the given surface kept where the picture does not show it: {len(made[1]):,} faces "
-          f"({seconds} s)", flush=True)
+    ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {"kept": True, "made": attempt,
+                                                                     "seconds": seconds}})
+    print(f"[REFINE] {prop.id}: the given surface kept where the picture does not show it: {len(made[1]):,} faces, "
+          f"{KEEP_TRIES[attempt]} ({seconds} s)", flush=True)
     return made
 
 
