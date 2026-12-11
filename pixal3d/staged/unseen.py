@@ -19,8 +19,10 @@ picture shows it and the given shape's surface everywhere else, as one closed su
                   nearest refined surface point lies: the same across the gap between the two surfaces, so the blend
                   crosses zero once there however far apart they lie (`blend`)
     the surface   marching cubes (marching.py) over the cells the blend may cross zero in (`band`: near either surface
-                  or between them, found from coarse cells down), and over every cell around an edge the surface
-                  crosses until none is left out (`surface`): closed whatever the signs
+                  or between them, found from coarse cells down) and over no other (`surface`): a cell is left out
+                  only where both surfaces lie beyond its reach on one side of it, so the blend takes the refined
+                  surface's sign at the band's edge - the two can differ there only where the given's sign is wrong
+                  (a column through holes of it) - and the surface is closed by construction
 """
 
 from __future__ import annotations
@@ -47,7 +49,6 @@ QUERY_POINTS = 1 << 21      # points a distance query takes at a time (~150 byte
 BRUTE_PAIRS = 1 << 22       # point-triangle pairs a time where the distances are found without a card
 CANDIDATES = 1 << 21        # triangle-column pairs a time of the columns' rasterization (~200 bytes each)
 PARENTS = 1 << 18           # cells of the band (two grid cells wide) the surface is made of at a time
-ROUNDS = 64                 # rounds of cells added around crossed edges at most (one or two where the signs hold)
 
 OFFSETS = torch.tensor([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)])
 LATTICE = torch.tensor([[x, y, z] for x in (0, 1, 2) for y in (0, 1, 2) for z in (0, 1, 2)])
@@ -403,7 +404,7 @@ def band(surfaces: tuple[Surface, Surface], grid: Grid) -> torch.Tensor:
     """The cells two grid cells wide (their lowest corners [P, 3]) that may hold a point where the blend is zero: one
     on either surface or between them (the blend of two distances of one sign has that sign). From cells BASE_CELL
     wide down, each halved where a point within its reach of its corner may be one: a distance changes no faster
-    than the point moves."""
+    than the point moves. So a cell left out lies wholly on one side of each surface: the side its corner is on."""
     refined, given = surfaces
     device = refined.vertices.device
     width = BASE_CELL
@@ -419,38 +420,31 @@ def band(surfaces: tuple[Surface, Surface], grid: Grid) -> torch.Tensor:
         cells = (cells[:, None, :] + OFFSETS.to(device) * width).reshape(-1, 3)
 
 
-def blend(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, points: torch.Tensor
-          ) -> tuple[torch.Tensor, torch.Tensor]:
+def blend(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, points: torch.Tensor,
+          edge: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """The blended distance at grid points [N, 3] - shown x the refined one + (1 - shown) x the given one - and the
-    weight `shown`, read at the nearest refined surface point."""
+    weight `shown`, read at the nearest refined surface point. At the points on the band's edge (`edge` [N]) the
+    blend has the refined distance's sign: there both surfaces lie on one side (`band`), and the refined surface's
+    sign is the exact one of a closed mesh, where a column through holes of the given can turn the given's over."""
     refined, given = surfaces
     a, nearest = refined.signed(points)
     b = given.signed(points)[0]
     shown_there = weight_at(weight, grid, nearest)
-    return (shown_there.double() * a + (1 - shown_there.double()) * b).float(), shown_there
+    mixed = (shown_there.double() * a + (1 - shown_there.double()) * b).float()
+    turned = edge & ((mixed < 0) != (a < 0))
+    return torch.where(turned, a.float(), mixed), shown_there
 
 
 def surface(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, cells: torch.Tensor,
             parents: int = PARENTS) -> tuple[np.ndarray, np.ndarray]:
     """Marching cubes over the grid cells of `cells` (two grid cells wide: `band`), `parents` of those at a time: the
-    blend at their corners, the triangles of each, a vertex for each edge crossed. Then again over the cells two wide
-    around every crossed edge that were left out, until none is: a surface open nowhere."""
-    device = cells.device
+    blend at their corners, the triangles of each, a vertex for each edge crossed. The blend has the refined
+    surface's sign at the band's edge (`blend`): one sign over each face there, as each lies in a cell `band` left
+    out or on the grid's border, MARGIN outside both shapes. So no edge on it is crossed: a surface open nowhere."""
+    band_keys = torch.unique(grid.key(cells))
     keys, places, triangles = [], [], []
-    done = torch.zeros(0, dtype=torch.long, device=device)
-    pending = torch.unique(grid.key(cells))
-    for _ in range(ROUNDS):
-        done = torch.unique(torch.cat((done, pending)))
-        around = []
-        for part in pending.split(parents):
-            crossed = _cubes(surfaces, weight, grid, grid.point(part), keys, places, triangles)
-            around.append(_around(grid, crossed))
-        pending = torch.unique(torch.cat(around))
-        pending = pending[~_member(pending, done)]
-        if not len(pending):
-            break
-    else:
-        raise RuntimeError(f"the kept surface is still open after {ROUNDS} rounds ({len(pending):,} cells left)")
+    for part in band_keys.split(parents):
+        _cubes(surfaces, weight, grid, grid.point(part), band_keys, keys, places, triangles)
     keys, places = torch.cat(keys), torch.cat(places)
     unique, where = torch.unique(keys, return_inverse=True)
     vertices = torch.zeros(len(unique), 3, dtype=torch.float64).index_copy_(0, where, places)
@@ -459,14 +453,16 @@ def surface(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid,
 
 
 def _cubes(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, part: torch.Tensor,
-           keys: list, places: list, triangles: list) -> torch.Tensor:
-    """Marching cubes over the grid cells of the cells two wide `part` [P, 3]: the crossed edges' places (on the CPU)
-    and triangles (three edge keys each: grid key of the edge's lower end x 3 + its axis) appended to the lists; the
-    crossed edges' keys returned."""
+           band_keys: torch.Tensor, keys: list, places: list, triangles: list) -> None:
+    """Marching cubes over the grid cells of the cells two wide `part` [P, 3], of the band whose cells' keys are
+    `band_keys` (sorted): the crossed edges' places (on the CPU) and triangles (three edge keys each: grid key of the
+    edge's lower end x 3 + its axis) appended to the lists."""
     device = part.device
     part_keys = grid.key(part)
     point_keys = torch.unique((part_keys[:, None] + grid.key(LATTICE.to(device))).reshape(-1))
-    values, shown_there = blend(surfaces, weight, grid, grid.point(point_keys))
+    points = grid.point(point_keys)
+    values, shown_there = blend(surfaces, weight, grid, points, _on_edge(grid, points, band_keys))
+    del points
     unit = (part[:, None, :] + OFFSETS.to(device)).reshape(-1, 3)
     corners = grid.key(torch.tensor(marching.CORNERS, device=device))
     unit_values = values[torch.searchsorted(point_keys, grid.key(unit)[:, None] + corners)]
@@ -484,7 +480,18 @@ def _cubes(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, 
     keys.append(edge_keys.cpu())
     places.append(grid.place(at).cpu())
     triangles.append(edge_keys[which].view(-1, 3).cpu())
-    return edge_keys
+
+
+def _on_edge(grid: Grid, points: torch.Tensor, band_keys: torch.Tensor) -> torch.Tensor:
+    """Whether each grid point [N, 3] is a corner of a grid cell outside the band (cells two wide `band_keys`,
+    sorted) or beyond the grid."""
+    size = torch.tensor(grid.size, device=points.device)
+    edge = torch.zeros(len(points), dtype=torch.bool, device=points.device)
+    for offset in OFFSETS.to(points.device):
+        lower = points - offset                                 # the lowest corner of a grid cell at the point
+        beyond = ((lower < 0) | (lower >= size)).any(1)
+        edge |= beyond | ~_member(grid.key(lower - lower % 2), band_keys)
+    return edge
 
 
 def _exactly(surfaces: tuple[Surface, Surface], grid: Grid, point_keys: torch.Tensor, shown_there: torch.Tensor,
@@ -507,19 +514,6 @@ def _exactly(surfaces: tuple[Surface, Surface], grid: Grid, point_keys: torch.Te
     t = torch.where(refined_once & given_once, shown * refined + (1 - shown) * given, t)
     t = torch.where(refined_once & (shown == 1), refined, t)
     return torch.where(given_once & (shown == 0), given, t)
-
-
-def _around(grid: Grid, edge_keys: torch.Tensor) -> torch.Tensor:
-    """The keys of the cells two grid cells wide that hold the four grid cells around each edge (`_cubes`' keys).
-    A surface that reaches the grid's edge could not be closed: an error."""
-    lower, axis = grid.point(edge_keys // 3), edge_keys % 3
-    step = torch.eye(3, dtype=torch.long, device=lower.device)
-    first, second = step[(axis + 1) % 3], step[(axis + 2) % 3]
-    cells = torch.cat([lower - i * first - j * second for i in (0, 1) for j in (0, 1)])
-    cells = cells - cells % 2
-    if not ((cells >= 0) & (cells <= torch.tensor(grid.size, device=lower.device) - 2)).all():
-        raise RuntimeError("the kept surface reaches the edge of its grid")
-    return torch.unique(grid.key(cells))
 
 
 def _member(keys: torch.Tensor, among: torch.Tensor) -> torch.Tensor:
