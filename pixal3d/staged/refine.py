@@ -75,6 +75,7 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
         vertices, faces, kept = reduced(vertices, faces, target, held)
     else:
         (vertices, faces), kept = coarsened(vertices, faces, target, ctx.device), 0
+    faces = facing_out(vertices, faces)
     if held and not kept:               # the seam did not hold: the kept side reduced with the rest, as before
         notes = ctx.store.get_small(prop.id, "notes")
         ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {**notes["keep_unseen"], "own": False}})
@@ -188,6 +189,20 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
     print(f"[REFINE] {prop.id}: the given surface kept where the picture does not show it: {len(made[1]):,} faces, "
           f"{made[2]:,} of them its own, {KEEP_TRIES[attempt]} ({seconds} s)", flush=True)
     return made
+
+
+def facing_out(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """A refiner's closed surface (marching cubes' and Hi3D's extraction are wound one way) facing out: turned over
+    where its signed volume is below zero, so the detail surface handed on never faces in, whichever way an
+    extraction winds (the caller's file promises it: what reads it turns nothing)."""
+    if not len(faces):
+        return faces
+    v = np.asarray(vertices, dtype=np.float64)
+    a, b, c = (v[faces[:, k]] for k in range(3))
+    if float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) >= 0:
+        return faces
+    print("[REFINE] the refiner's surface faced in: turned over", flush=True)
+    return np.ascontiguousarray(np.asarray(faces)[:, [0, 2, 1]])
 
 
 def half_turn(vertices: np.ndarray) -> np.ndarray:
