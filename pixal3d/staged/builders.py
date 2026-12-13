@@ -33,9 +33,9 @@ import torch
 import torch.nn as nn
 
 from ..modules import exact
+from ..utils import local_models
 
 NAMES = ("rembg", "moge", "dino", "naf")
-MOGE_REPO = "models--Ruicheng--moge-2-vitl"        # app.py MOGE_MODEL_NAME, as the Hugging Face cache names it
 
 
 @dataclass(frozen=True)
@@ -50,18 +50,11 @@ class ModelPaths:
 
 def default_paths(models_root: Path) -> ModelPaths:
     """The layout install.py leaves under the models folder (Spellcast3D's models/pixal3d, the checkout's MODELS).
-    MoGe-2 lies in a Hugging Face cache: the snapshot refs/main names, as hf_hub_download picks it offline."""
+    MoGe-2 lies in the Hugging Face cache under it, where utils/local_models.moge_checkpoint finds it: install.py's
+    pinned place first, an older install's after; the pinned place (missing) when it is in neither."""
     root = Path(models_root)
-    moge = root / "hub" / MOGE_REPO
-    try:
-        revision = (moge / "refs" / "main").read_text(encoding="utf-8").strip()
-    except OSError:
-        revision = ""
-    checkpoint = moge / "snapshots" / (revision or "main") / "model.pt"
-    if not checkpoint.is_file():
-        found = sorted((moge / "snapshots").glob("*/model.pt"))
-        if found:
-            checkpoint = found[-1]
+    hub_cache = str(root / "hub")
+    checkpoint = local_models.moge_checkpoint(hub_cache) or local_models.moge_pinned_path(hub_cache)
     hub = root / "torch" / "hub"
     return ModelPaths(rembg=str(root / "RMBG-2.0"), moge=str(checkpoint), dino=str(root / "dinov3"),
                       naf_repo=str(hub / "valeoai_NAF_main"), naf_weights=str(hub / "checkpoints" / "naf_release.pth"))
