@@ -433,3 +433,5 @@ If you find this work useful, please consider citing:
 
 This project is released under the [MIT License](LICENSE). The third-party components included in this project remain licensed under their respective original terms; see [NOTICE](NOTICE) for the full list of dependencies and their licenses.
 
+The weights `install.py` downloads keep their own licenses. MoGe-2's (`model.pt` from [microsoft/moge-2-vitl](https://huggingface.co/microsoft/moge-2-vitl), the camera of a single picture) are released under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/), non-commercial use only, as its model card states; MoGe's code is MIT, with its DINOv2 modules under Apache 2.0.
+

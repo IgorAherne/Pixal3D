@@ -20,7 +20,7 @@ import o_voxel
 # Constants & Defaults
 # ============================================================================
 
-MOGE_MODEL_NAME = "Ruicheng/moge-2-vitl"
+MOGE_MODEL_NAME = "microsoft/moge-2-vitl"   # install.py pins its file (pixal3d/utils/local_models.py)
 MODEL_PATH = "TencentARC/Pixal3D"
 
 IMAGE_COND_CONFIGS = {
@@ -65,7 +65,9 @@ def build_image_cond_model(config: dict):
 
 def load_moge_model(device="cuda", model_name=MOGE_MODEL_NAME):
     from moge.model.v2 import MoGeModel
-    moge_model = MoGeModel.from_pretrained(model_name)
+    from pixal3d.utils.local_models import moge_checkpoint
+    # the file install.py put in the HuggingFace cache, or the one an older install has; the repo id otherwise
+    moge_model = MoGeModel.from_pretrained(moge_checkpoint() or model_name)
     moge_model = moge_model.to(device)
     moge_model.eval()
     return moge_model

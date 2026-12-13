@@ -113,9 +113,9 @@ UTILS3D_MOGE_ARCHIVE = "https://github.com/EasternJournalist/utils3d-moge/archiv
 NAF_HUB_REPO = "valeoai/NAF"
 NAF_CHECKPOINT = "https://github.com/valeoai/NAF/releases/download/model/naf_release.pth"
 
-# HuggingFace repos pulled during install so the first run doesn't stall.
+# HuggingFace repos pulled during install so the first run doesn't stall. MoGe-2 is not among them: its one file
+# comes pinned (a commit and its SHA-256: pixal3d/utils/local_models.py, MOGE_*), see download_moge.
 PIXAL3D_REPO = "TencentARC/Pixal3D"
-MOGE_REPO = "Ruicheng/moge-2-vitl"
 DINOV3_REPO = "camenduru/dinov3-vitl16-pretrain-lvd1689m"
 
 # Single-view cascade only. The *_mv checkpoints are another ~17 GB and are
@@ -435,7 +435,6 @@ def download_hf_models(include_mv: bool = False, workers: int = HF_DEFAULT_WORKE
 
     repos = [
         (PIXAL3D_REPO, patterns),
-        (MOGE_REPO, None),
     ]
     # DINOv3 comes from MODELS/dinov3; only pull the mirror repo if that failed.
     if not (CODE_DIR / "MODELS" / "dinov3" / "config.json").exists():
@@ -463,6 +462,39 @@ def download_hf_models(include_mv: bool = False, workers: int = HF_DEFAULT_WORKE
                         f"Failed to download {repo_id} after {HF_MAX_RETRIES} attempts. "
                         f"Progress is kept - re-run install.py to continue."
                     )
+
+
+def _local_models():
+    """pixal3d/utils/local_models.py, loaded from its file: it needs the standard library alone, while importing the
+    pixal3d package would import torch."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("pixal3d_local_models",
+                                                  CODE_DIR / "pixal3d" / "utils" / "local_models.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def download_moge():
+    """MoGe-2's model.pt (the camera of a single picture) from Microsoft's repository at the pinned commit, SHA-256
+    checked, into the HuggingFace cache under HF_HOME as huggingface_hub lays out that commit (refs/main names it).
+    Skipped where the file is there already: the pinned one, or the one an older install downloaded from the
+    repository MoGe-2 moved away from (the same file)."""
+    lm = _local_models()
+    hub = str(HF_HOME / "hub")
+    found = lm.moge_checkpoint(hub)
+    if found:
+        print(f"[INFO] MoGe-2 already present ({found}), skipping download.")
+        return
+    dest = Path(lm.moge_pinned_path(hub))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://huggingface.co/{lm.MOGE_REPO}/resolve/{lm.MOGE_REVISION}/{lm.MOGE_FILE}"
+    download_file([url], dest, f"MoGe-2 ({lm.MOGE_SIZE / 1e9:.1f} GB)", lm.MOGE_SHA256)
+    refs = dest.parents[2] / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "main").write_text(lm.MOGE_REVISION, encoding="utf-8")
+    print("  MoGe-2 ready.")
 
 
 def download_naf():
@@ -597,6 +629,7 @@ def install_dependencies(args):
         if args.models_only:
             # Resuming an interrupted weights download - the packages are already in.
             download_naf()
+            download_moge()
             download_hf_models(include_mv=args.mv, workers=args.dl_workers)
             print("\nModel downloads completed successfully!")
             return
@@ -685,6 +718,7 @@ def install_dependencies(args):
 
         # 6. Pre-download the HuggingFace weights
         if not args.skip_models:
+            download_moge()
             download_hf_models(include_mv=args.mv, workers=args.dl_workers)
 
         # 7. Pillow last, so nothing pulls standard Pillow back in afterwards
