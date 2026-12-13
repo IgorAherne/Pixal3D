@@ -23,6 +23,9 @@ picture shows it and the given shape's surface everywhere else, as one closed su
                   only where both surfaces lie beyond its reach on one side of it, so the blend takes the refined
                   surface's sign at the band's edge - the two can differ there only where the given's sign is wrong
                   (a column through holes of it) - and the surface is closed by construction
+    own vertices  where the surface is wholly one shape's, its vertices merged onto that shape's own (`own_vertices`):
+                  that side comes out as the given shape's own triangles, which lead the faces and are counted, so
+                  that the reductions after this leave them as they are (refine.reduced)
 """
 
 from __future__ import annotations
@@ -60,18 +63,19 @@ def keeps_unseen(req: Any) -> bool:
 
 
 def kept(given: tuple[np.ndarray, np.ndarray], refined: tuple[np.ndarray, np.ndarray], resolution: int,
-         device: str, parents: int = PARENTS) -> tuple[np.ndarray, np.ndarray]:
+         device: str, parents: int = PARENTS) -> tuple[np.ndarray, np.ndarray, int]:
     """One closed surface: the refined one where the picture shows it, the given one elsewhere. Both meshes (vertices,
-    faces) in the picture's frame, its viewer at +Z; the result too (float64 vertices, int64 faces). `parents`: the
-    band's cells the surface is made of at a time (the step's card memory goes with it)."""
+    faces) in the picture's frame, its viewer at +Z; the result too (float64 vertices, int64 faces), its first `own`
+    faces the given shape's own triangles (own_vertices), which the reductions after it leave as they are.
+    `parents`: the band's cells the surface is made of at a time (the step's card memory goes with it)."""
     grid = Grid.around((given[0], refined[0]), resolution)
     surfaces = Surface(*refined, grid, device), Surface(*given, grid, device)
     weight = shown(surfaces, grid)
     vertices, faces = surface(surfaces, weight, grid, band(surfaces, grid), parents)
-    vertices, faces = own_vertices(surfaces, weight, grid, vertices, faces)
+    vertices, faces, own = own_vertices(surfaces, weight, grid, vertices, faces)
     if not np.isfinite(vertices).all():
         raise RuntimeError(f"{int((~np.isfinite(vertices).all(1)).sum())} of the kept surface's points are not finite")
-    return vertices, faces
+    return vertices, faces, own
 
 
 # =====================================================================================================================
@@ -141,14 +145,19 @@ class Surface:
         crossing, and whether there are both."""
         return self.columns[2].first_two()
 
-    def corners(self, places: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The mesh's own vertices welded by place (a GLB repeats them along its seams) [W, 3], and for each of
-        `places` [N, 3] the nearest corner of its nearest triangle, as a row of them [N]."""
+    def welded(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The mesh's own vertices welded by place (a GLB repeats them along its seams) [W, 3], and its triangles as
+        rows of them [F, 3]."""
         welded, where = torch.unique(self.vertices, dim=0, return_inverse=True)
+        return welded, where[self.faces]
+
+    def corners(self, places: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The mesh's welded vertices (`welded`) [W, 3], and for each of `places` [N, 3] the nearest corner of its
+        nearest triangle, as a row of them [N]."""
+        welded, triangles = self.welded()
         found = []
         for part in places.split(QUERY_POINTS):
-            face = self.nearest(part)[2]
-            ends = where[self.faces[face]]                                      # [n, 3] welded corners
+            ends = triangles[self.nearest(part)[2]]                             # [n, 3] welded corners
             gap = (welded[ends] - part[:, None, :]).norm(dim=-1)
             found.append(ends.gather(1, gap.argmin(1, keepdim=True))[:, 0])
         return welded, torch.cat(found) if found else torch.zeros(0, dtype=torch.long, device=places.device)
@@ -529,14 +538,16 @@ def _member(keys: torch.Tensor, among: torch.Tensor) -> torch.Tensor:
 # =====================================================================================================================
 
 def own_vertices(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: Grid, vertices: np.ndarray,
-                 faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                 faces: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
     """The kept surface with, where it is wholly one surface's (shown 1 or 0 in its cell of the weight's grid and in
     every cell beside it), that surface's own vertices: each vertex there merged onto the nearest corner of its
     nearest triangle of that surface, the triangles that collapse dropped, those left over one corner triple kept as
     many times as their orientations do not cancel. So that side comes out as the surface's own vertices and, mostly,
     its own triangles at its own density - the marching cubes' fine triangles there would have the reductions after
     this choose other vertices than its own - and it stays closed: merging vertices and dropping what collapses or
-    cancels takes no edge out of a pair. A vertex whose triangle would turn over is not merged."""
+    cancels takes no edge out of a pair. A vertex whose triangle would turn over is not merged. The triangles that are
+    the given surface's own (its three welded corners, wound as the kept surface runs) come first, and their count
+    is the third answer."""
     device = weight.device
     points = torch.as_tensor(vertices, dtype=torch.float64, device=device)
     rows = torch.as_tensor(faces, dtype=torch.long, device=device)
@@ -549,6 +560,7 @@ def own_vertices(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: 
         welded, corner = own.corners(points[chosen])
         target[chosen] = corner + base
         places.append(welded)
+        given_base = base                   # (the given surface's welded vertices, the last block, start here)
         base += len(welded)
     places = torch.cat(places)
     touched = (target[rows] != rows).any(1)
@@ -565,8 +577,26 @@ def own_vertices(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: 
         target[stay] = stay
     else:
         raise RuntimeError(f"triangles of the kept surface still turn over after {FLIP_ROUNDS} rounds")
-    used, rows = torch.unique(torch.cat((rows, _netted(mapped[live]))), return_inverse=True)
-    return places[used].cpu().numpy(), rows.cpu().numpy()
+    rows = torch.cat((rows, _netted(mapped[live])))
+    own = _among(rows, surfaces[1].welded()[1], given_base)
+    rows = rows[torch.argsort((~own).to(torch.int8), stable=True)]
+    used, rows = torch.unique(rows, return_inverse=True)
+    return places[used].cpu().numpy(), rows.cpu().numpy(), int(own.sum())
+
+
+def _among(rows: torch.Tensor, triangles: torch.Tensor, base: int) -> torch.Tensor:
+    """Whether each row of corners [N, 3] is one of `triangles` [T, 3] once `base` is taken from its corners (corners
+    in any order; a row with a corner below `base` is none)."""
+    found = torch.zeros(len(rows), dtype=torch.bool, device=rows.device)
+    candidates = (rows >= base).all(1).nonzero().squeeze(1)
+    if not len(candidates) or not len(triangles):
+        return found
+    together = torch.cat((triangles.sort(1).values, (rows[candidates] - base).sort(1).values))
+    _, group = torch.unique(together, dim=0, return_inverse=True)
+    known = torch.zeros(int(group.max()) + 1, dtype=torch.bool, device=rows.device)
+    known[group[:len(triangles)]] = True
+    found[candidates] = known[group[len(triangles):]]
+    return found
 
 
 # Rounds of vertices kept back from merging where a triangle would turn over: holding one back can turn its

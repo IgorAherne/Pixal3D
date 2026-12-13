@@ -42,7 +42,6 @@ from .refine import half_turn
 
 STRUCTURES = (64, 128, 192)                 # each pass's structure grid; the decoder extracts at 8x
 BUDGETS = (80_000, 90_000, 110_000)         # the voxels a pass takes at most (sparc3d's PASS_BUDGETS)
-FACE_TARGETS = (1_000_000, 1_000_000, 2_000_000)    # the faces a pass's mesh is reduced to (sparc3d's TARGET_FACE_COUNTS)
 PASSES = {1024: 2, 1536: 3}                 # the request's resolution -> Hi3D's passes
 STEPS = 25                                  # scheduler updates a pass (the checkpoint's scheduler_config)
 SAMPLE_PARTS = ("hi3d_p1", "hi3d_p2", "hi3d_p3")
@@ -85,7 +84,7 @@ def first_pass(req: Any) -> int:
 
 
 def rung(req: Any, index: int) -> int:
-    """Where on Hi3D's ladder (STRUCTURES, BUDGETS, FACE_TARGETS) pass `index` of the request works: its own place, or
+    """Where on Hi3D's ladder (STRUCTURES, BUDGETS) pass `index` of the request works: its own place, or
     for a refining request the place of the grid that pass was asked at - so its finest pass can run twice."""
     asked = getattr(req, "refine_passes", None) or ()
     return PASSES[int(asked[index - first_pass(req)])] - 1 if refining(req) else index
@@ -670,8 +669,8 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
         size = getattr(ctx.loader, "size_mib", None)
         decoder = (size("hi3d_vae") if size is not None else None) or DECODER_MIB
         # (refined as its back's picture shows it: hand_over turns it into the given shape's frame again)
-        refine.hand_over(ctx, prop, back_to_coarse(vertices, frames), faces, FACE_TARGETS[rung(prop.req, index)],
-                         from_back(prop.req), decoder, "hi3d_vae")
+        refine.hand_over(ctx, prop, back_to_coarse(vertices, frames), faces, from_back(prop.req), decoder,
+                         "hi3d_vae")
         store.put_small(prop.id, "hi3d_frames", frames)
     ctx.emit(_parts().Event("step", part, prop.id, 2, 2))
 

@@ -48,7 +48,6 @@ RETREAT_PART = "d3d_r1024"
 PARTS = ("d3d_cond", *STAGE_PARTS, RETREAT_PART)
 NETWORKS = dict(zip(STAGES, ("d3d_t512", "d3d_t1024", "d3d_t1536")))
 ENCODER = "d3d_dino"
-FACE_TARGET = 2_000_000                     # the faces the mesh is reduced to (the checkpoint pipeline's default)
 LEAN_ROWS = 16_384                          # rows a time through the blocks' attention and MLPs (the same bits)
 TIGHT_LEAN_ROWS = 4_096                     # ... on the tight rung of a stage that has nowhere to give way
 NO_TOKEN_LIMIT = 1 << 40                    # the stages never shrink a mesh to fewer tokens
@@ -407,7 +406,7 @@ def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: t
     held = (size(NETWORKS[stage]) if size is not None else None) or memory.weights_mib(cards.kernels(ctx.device))
     vertices = given_frame(vertices, center, factor)
     refine.hand_over(ctx, prop, np.ascontiguousarray(vertices.double().cpu().numpy()),
-                     np.ascontiguousarray(faces.long().cpu().numpy()), FACE_TARGET, from_back(prop.req), held,
+                     np.ascontiguousarray(faces.long().cpu().numpy()), from_back(prop.req), held,
                      NETWORKS[stage])
 
 

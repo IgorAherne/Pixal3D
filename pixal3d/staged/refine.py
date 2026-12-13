@@ -4,8 +4,10 @@ whose shape is a mesh one of them makes: the given shape in, the refined mesh ha
     given_mesh     the shape a refining request starts from (parts.cutout puts it: Prepared.mesh, the engine's frame)
     refined_mesh   the refiner's last mesh: back in the given shape's frame (and turned back where the picture showed
                    its back: half_turn), the given shape's surface kept where the picture does not show it where the
-                   request asks (`kept_unseen`, staged/unseen.py), reduced to the refiner's face target, fitted into
-                   the cube with the fit's scale beside it (`hand_over`, `into_cube`)
+                   request asks (`kept_unseen`, staged/unseen.py), reduced to the model's detail surface
+                   (`detail_faces`) - around the given shape's own triangles kept there (`reduced`), or on the card
+                   where there are none (`coarsened`) -, fitted into the cube with the fit's scale beside it
+                   (`hand_over`, `into_cube`)
     mesh_encode    the part: the mesh into TRELLIS.2's shape latent (the encoder paired with the shape decoder Pixal3D
                    ships, downloaded with Hi3D): the texture flow's input and tokens, and the texture decoder's guide
                    tables from the mesh's own voxels (mesh_subs); then cond_hr, tex and finish as for a Pixal3D prop
@@ -14,6 +16,13 @@ A refiner's mesh is one closed surface (Hi3D's extraction and Direct3D-V3's marc
 DecodedMesh.closed says so to the caller, whose GLB step then simplifies it instead of remeshing it (CLOSED). The
 mesh is handed over fitted into the cube for the texture's sake, and DecodedMesh.cube_scale tells the caller's GLB step
 how to take it back out (into_cube).
+
+The mesh handed over is the model's DETAIL SURFACE: the caller keeps it beside the model's working mesh (its own
+reduction to the prop's budget) and gives it back as the given shape of the model's next refinement. Where the picture
+does not show the model, the Keep step makes the surface of the given's own triangles, and the reduction here leaves
+them as they are - so a kept side stays what it was, pass after pass, at the detail surface's density (four million
+faces at 1536 carry the refiner's creases; two million lose a tenth of them, and a uniform reduction of a kept side
+wears it away a little more every pass).
 """
 
 from __future__ import annotations
@@ -32,6 +41,7 @@ CLOSED = frozenset(GEOMETRIES)              # ... and whose mesh is one closed s
 GIVEN, MESH, SUBS = "given_mesh", "refined_mesh", "mesh_subs"       # the store's items (above)
 CUBE_FIT = 0.499                            # the mesh's furthest vertex from the centre once fitted into the cube
 LATENT_LEVELS = 4                           # the shape latent's grid is the texture resolution / 16
+DETAIL_FACES = 4_000_000                    # the detail surface's faces at 1536 (detail_faces)
 
 
 def makes_mesh(req: Any) -> bool:
@@ -39,22 +49,38 @@ def makes_mesh(req: Any) -> bool:
     return getattr(req, "geometry", "pixal3d") in GEOMETRIES
 
 
-def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, target: int, turned: bool,
+def detail_faces(resolution: int) -> int:
+    """The faces a model's detail surface is reduced to at the grid `resolution`: DETAIL_FACES at 1536, as the
+    surface's area in cells (the square of the grid) at another (1024: 1.78 M)."""
+    return int(round(DETAIL_FACES * (int(resolution) / 1536) ** 2))
+
+
+def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turned: bool,
               holding_mib: float, network: str | None = None) -> None:
     """The refiner's last mesh, in the given shape's frame (turned half round where `turned`: the picture showed its
-    back), as the prop's `refined_mesh`: with the given shape's surface where the picture does not show it where the
-    request keeps that (`kept_unseen`), turned back, reduced to `target` faces, fitted into the cube; and for a
-    textured prop its dual grid started ahead at the resolution `mesh_encode` is foreseen to settle on (`holding_mib`:
-    the refiner's network on the card now, `network`, where the shape encoder will stand)."""
+    back), as the prop's `refined_mesh`, the model's detail surface: with the given shape's surface where the picture
+    does not show it where the request keeps that (`kept_unseen`), turned back, reduced to `detail_faces` - around the
+    given's own triangles there where it kept them (`reduced`), else on the card (`coarsened`) -, fitted into the
+    cube; and for a textured prop its dual grid started ahead at the resolution `mesh_encode` is foreseen to settle on
+    (`holding_mib`: the refiner's network on the card now, `network`, where the shape encoder will stand)."""
+    target = detail_faces(prop.req.resolution)
+    held = 0
     if unseen.keeps_unseen(prop.req):
-        vertices, faces = kept_unseen(ctx, prop, vertices, faces, target, turned, network)
+        vertices, faces, held = kept_unseen(ctx, prop, vertices, faces, target, turned, network)
     began = time.perf_counter()
     if turned:
         vertices = half_turn(vertices)
     count = len(vertices)
-    vertices, faces = simplified(vertices, faces, target, ctx.device)
+    if held:
+        vertices, faces, kept = reduced(vertices, faces, target, held)
+    else:
+        (vertices, faces), kept = coarsened(vertices, faces, target, ctx.device), 0
+    if held and not kept:               # the seam did not hold: the kept side reduced with the rest, as before
+        notes = ctx.store.get_small(prop.id, "notes")
+        ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {**notes["keep_unseen"], "own": False}})
     vertices, scale = into_cube(vertices)
     print(f"[REFINE] the mesh: {len(faces):,} faces of {count:,} points"
+          + (f", {kept:,} of them the given shape's own" if kept else "")
           + (f", scaled by {scale:.3f} into the cube" if scale < 1.0 else "")
           + f" ({time.perf_counter() - began:.1f} s)", flush=True)
     # a large item: the mesh (tens of MB) may go to the work folder while the prop waits for its texture
@@ -98,14 +124,14 @@ def card_room_mib(ctx: Any) -> float | None:
 
 
 def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, target: int, turned: bool,
-                network: str | None) -> tuple[np.ndarray, np.ndarray]:
+                network: str | None) -> tuple[np.ndarray, np.ndarray, int]:
     """The refiner's mesh with the given shape's surface where the picture does not show it (unseen.kept), in the
-    picture's frame. Made from the refiner's mesh as it came - reduced first it would be reduced twice, and its
-    finest relief goes -: beside the refiner's network where the card has room for it (keep_mib), else with the
-    network let go; where even that is short, or the card runs out all the same, from the mesh reduced first, to what
-    fits and at least to `target` faces, in smaller parts. The refinement is never lost to it: where it cannot be made
-    (the card's memory, or any error) the refiner's mesh goes on as it came, and the prop's notes and the log say why
-    (notes "keep_unseen")."""
+    picture's frame, and how many of its first faces are the given shape's own triangles. Made from the refiner's
+    mesh as it came - reduced first it would be reduced twice, and its finest relief goes -: beside the refiner's
+    network where the card has room for it (keep_mib), else with the network let go; where even that is short, or the
+    card runs out all the same, from the mesh reduced first, to what fits and at least to `target` faces, in smaller
+    parts. The refinement is never lost to it: where it cannot be made (the card's memory, or any error) the refiner's
+    mesh goes on as it came, none of it held, and the prop's notes and the log say why (notes "keep_unseen")."""
     from .runner import classify, describe
     from .types import Cancelled
 
@@ -126,14 +152,14 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
             torch.cuda.empty_cache()
         last, refined = attempt == tries[-1], (vertices, faces)
         if attempt == "reduced":
-            refined = simplified(vertices, faces, target, ctx.device)
+            refined = coarsened(vertices, faces, target, ctx.device)
         elif attempt == "alone":
             room = card_room_mib(ctx)
             fits = len(faces) if room is None else \
                 int((room / 1.1 - KEEP_FIXED_MIB) * 2**20 / KEEP_BYTES_PER_FACE) - len(shape[1])
             if fits < len(faces):
                 attempt = "reduced"
-                refined = simplified(vertices, faces, max(target, fits), ctx.device)
+                refined = coarsened(vertices, faces, max(target, fits), ctx.device)
         try:
             with torch.inference_mode():
                 made = unseen.kept(shape, refined, int(prop.req.resolution), ctx.device,
@@ -156,11 +182,11 @@ def kept_unseen(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, ta
         ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {**noted, "seconds": seconds}})
         print(f"[REFINE] {prop.id}: what the picture does not show could not be kept ({noted['error']}); the "
               f"refined surface is handed over everywhere ({seconds} s)", flush=True)
-        return vertices, faces
+        return vertices, faces, 0
     ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {"kept": True, "made": attempt,
                                                                      "seconds": seconds}})
     print(f"[REFINE] {prop.id}: the given surface kept where the picture does not show it: {len(made[1]):,} faces, "
-          f"{KEEP_TRIES[attempt]} ({seconds} s)", flush=True)
+          f"{made[2]:,} of them its own, {KEEP_TRIES[attempt]} ({seconds} s)", flush=True)
     return made
 
 
@@ -185,16 +211,46 @@ def into_cube(vertices: np.ndarray) -> tuple[np.ndarray, float]:
     return vertices * scale, scale
 
 
-def simplified(vertices: np.ndarray, faces: np.ndarray, target: int,
-               device: str | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """The mesh reduced to about `target` faces when it has more (the extraction's 7-14 M faces at 1536 are far
-    beyond what carries the detail, and the texture's dual grid, the mesh's RAM and the hub's own reduction all go
-    by the count): cumesh's quadric simplification on the card (the hub's finish reduces every mesh with it; a
-    7.7 M-face mesh in 1.2 s, within a tenth of a fine voxel of pyfqmr's result on average), or pyfqmr as Hi3D's
-    own pipeline does (9 s on the CPU, which holds Python's lock meanwhile) where cumesh or a card is missing."""
-    if faces.shape[0] <= target:
+def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0) -> tuple[np.ndarray, np.ndarray, int]:
+    """The mesh reduced to about `target` faces by pyfqmr on the CPU, around its first `held` faces - the given
+    shape's own triangles, kept where the picture does not show it (unseen.kept) - which it leaves as they are:
+    pyfqmr holds an open border, which cumesh cannot (an edge between two border points collapses to its middle), so
+    the rest is reduced with the seam held and joined to them again at the seam's points. A rest of more than
+    CHUNK_FACES faces is reduced in pieces of about
+    that many, each with its border held, so that pyfqmr's tables (about 360 bytes a face) never take more than half a
+    gigabyte of RAM; the pieces' borders are left at their density, for the next reduction. The held faces count
+    against the target and the rest gets what is left, at least a quarter of it (a given shape that fills the target
+    leaves the model over it by as much). Where a seam does not come back whole, the mesh is reduced without the held
+    faces (and as one where even the pieces do not join). Python's lock is held meanwhile: a kept surface of 10.7 M
+    faces to 4 M takes about 24 s. (The vertices, the faces with the held ones first, how many are held.)"""
+    faces = np.asarray(faces)
+    if held:
+        faces, held = _seam_held(faces, held)
+    want = max(target - held, target // 4)
+    if len(faces) - held <= want:
+        return vertices, faces, held
+    pinched, parts = _pieces(vertices, faces[held:])
+    goals = [max(1, round((want - len(pinched)) * len(part) / max(len(faces) - held - len(pinched), 1)))
+             for part in parts]
+    joined, out, border = _joined(vertices, [faces[:held], pinched, *parts], [None, None, *goals])
+    if _open_edges(out, among=border):
+        print(f"[REFINE] a seam of the reduction ({held:,} kept faces, {len(parts)} pieces) did not come back "
+              f"whole: the mesh is reduced {'without them' if held else 'as one'}", flush=True)
+        if held:
+            return reduced(vertices, faces, target)
+        joined, out = _quadric(vertices, faces, target)
+    return joined, out, held
+
+
+CHUNK_FACES = 1_500_000     # the faces pyfqmr reduces at a time (reduced)
+
+
+def coarsened(vertices: np.ndarray, faces: np.ndarray, target: int, device: str) -> tuple[np.ndarray, np.ndarray]:
+    """A refiner's mesh with nothing to hold reduced to about `target` faces on the card by cumesh (its 7-20 M faces
+    in a second or two, outside the process's RAM), or by `reduced` where there is no card or no cumesh."""
+    if len(faces) <= target:
         return vertices, faces
-    if device is not None and torch.device(device).type == "cuda":
+    if torch.device(device).type == "cuda":
         try:
             import cumesh
         except ImportError:
@@ -209,6 +265,82 @@ def simplified(vertices: np.ndarray, faces: np.ndarray, target: int,
             del mesh
             return (np.ascontiguousarray(fewer_vertices.double().cpu().numpy()),
                     np.ascontiguousarray(fewer_faces.long().cpu().numpy()))
+    return reduced(vertices, faces, target)[:2]
+
+
+def _pieces(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+    """The faces at an edge more than two faces share (where the surface pinches: pyfqmr would move that edge, which is
+    no border of its piece, and open the join), and the others in pieces of about CHUNK_FACES, slabs along the mesh's
+    longest side - one piece where they are fewer, and then nothing pinched is set apart."""
+    if len(faces) <= CHUNK_FACES:
+        return faces[:0], [faces]
+    width = int(faces.max()) + 1
+    edges = _edge_keys(faces, width)
+    keys, uses = np.unique(edges, return_counts=True)
+    pinched = np.isin(edges.reshape(3, -1), keys[uses > 2]).any(0)
+    free = faces[~pinched]
+    middles = np.asarray(vertices, dtype=np.float64)[free].mean(1)
+    axis = int(np.argmax(middles.max(0) - middles.min(0)))
+    free = free[np.argsort(middles[:, axis], kind="stable")]
+    return faces[pinched], np.array_split(free, -(-len(free) // CHUNK_FACES))
+
+
+def _joined(vertices: np.ndarray, pieces: list[np.ndarray], goals: list[int | None]) -> tuple:
+    """The pieces each reduced to its goal by pyfqmr with its border held (None: as it is), and joined again: a
+    border point comes back from pyfqmr bit for bit, so the pieces meet at equal points. (The points, the faces in the
+    pieces' order, the points on a border between pieces.)"""
+    owners = np.zeros(len(vertices), dtype=np.int64)
+    for piece in pieces:
+        owners[np.unique(piece)] += 1
+    rows, faces, base = [], [], 0
+    for piece, goal in zip(pieces, goals):
+        if not len(piece):
+            continue
+        used, local = np.unique(piece, return_inverse=True)
+        local = local.reshape(-1, 3)
+        points, triangles = (vertices[used], local) if goal is None else _quadric(vertices[used], local, goal)
+        rows.append(np.asarray(points, dtype=np.float64))
+        faces.append(triangles + base)
+        base += len(points)
+    every = np.concatenate(rows)
+    _, first, where = np.unique(_rows(every), return_index=True, return_inverse=True)
+    order = np.argsort(first)                           # the points in the order they first come (held first)
+    rank = np.empty(len(order), dtype=np.int64)
+    rank[order] = np.arange(len(order))
+    where = rank[where.reshape(-1)]
+    joined = every[first[order]]
+    border_rows = _rows(np.asarray(vertices, dtype=np.float64)[owners > 1])
+    on_border = np.isin(_rows(joined), border_rows)
+    return joined, where[np.concatenate(faces)], np.nonzero(on_border)[0]
+
+
+def _seam_held(faces: np.ndarray, held: int) -> tuple[np.ndarray, int]:
+    """The faces with the held ones that have an edge more than two faces share (where the kept surface pinches)
+    given back to the rest: pyfqmr holds the edges of its border, those it has once, and would move a seam edge it
+    has more than once. So every edge of the seam is one the held faces and the rest have once each. (The faces, the
+    held ones first; how many.)"""
+    width = int(faces.max()) + 1
+    near = np.zeros(width, dtype=bool)
+    near[faces[:held]] = True
+    beside = faces[held:][near[faces[held:]].sum(1) >= 2]   # (the rest's faces that can share an edge with them)
+    edges = _edge_keys(np.concatenate((faces[:held], beside)), width)
+    keys, uses = np.unique(edges, return_counts=True)
+    pinched = np.isin(edges.reshape(3, -1)[:, :held], keys[uses > 2]).any(0)
+    if not pinched.any():
+        return faces, held
+    return np.concatenate((faces[:held][~pinched], faces[:held][pinched], faces[held:])), held - int(pinched.sum())
+
+
+def _edge_keys(faces: np.ndarray, width: int) -> np.ndarray:
+    """One key per edge of each face [3F], the faces' first edges first, then their second ones, then their third."""
+    edges = np.sort(np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])), 1).astype(np.int64)
+    return edges[:, 0] * width + edges[:, 1]
+
+
+def _quadric(vertices: np.ndarray, faces: np.ndarray, target: int) -> tuple[np.ndarray, np.ndarray]:
+    """pyfqmr's reduction to about `target` faces (none when it has no more), its open borders held."""
+    if len(faces) <= target:
+        return np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int64)
     import pyfqmr
 
     simplifier = pyfqmr.Simplify()
@@ -217,6 +349,23 @@ def simplified(vertices: np.ndarray, faces: np.ndarray, target: int,
     fewer_vertices, fewer_faces, _ = simplifier.getMesh()
     return (np.ascontiguousarray(fewer_vertices, dtype=np.float64),
             np.ascontiguousarray(fewer_faces, dtype=np.int64))
+
+
+def _rows(points: np.ndarray) -> np.ndarray:
+    """Each point [N, 3] as one value of its bytes (float64), to sort and find points equal bit for bit."""
+    return np.ascontiguousarray(points, dtype=np.float64).view(np.dtype((np.void, 24))).reshape(-1)
+
+
+def _open_edges(faces: np.ndarray, among: np.ndarray | None = None) -> int:
+    """The edges of the mesh that one face alone has - only those with both ends among the vertices `among`, where
+    given."""
+    width = int(faces.max()) + 1
+    keys, uses = np.unique(_edge_keys(faces, width), return_counts=True)
+    keys = keys[uses == 1]
+    if among is not None:
+        keys = keys[np.isin(np.stack((keys // width, keys % width)), among).all(0)]
+    return len(keys)
+
 
 # =====================================================================================================================
 # The texture's latent and guide tables from the mesh
