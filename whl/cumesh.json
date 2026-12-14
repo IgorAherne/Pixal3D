@@ -1,14 +1,14 @@
 {
-  "wheel": "cumesh-0.0.1.post7+cu128torch2.8-cp311-cp311-win_amd64.whl",
-  "sha256": "260cfca3c09cdde8feca7d05d8a99d62bb8a92b6398fe3f761cb75934298e2d8",
-  "size_bytes": 13971305,
-  "built": "2026-11-26T21:35:17+00:00",
-  "build_seconds": 539,
+  "wheel": "cumesh-0.0.1.post8+cu128torch2.8-cp311-cp311-win_amd64.whl",
+  "sha256": "d3d5c0d7719db58095a2d3dc402529c279deffd077fda3d2f0efb6330e6504e6",
+  "size_bytes": 13972412,
+  "built": "2026-12-14T12:57:15+00:00",
+  "build_seconds": 855,
   "sources": {
     "fork": {
       "repo": "https://github.com/IgorAherne/CuMesh.git",
       "branch": "spellcast3d",
-      "commit": "189950a5f7b8024a1bd7db8870c07c2fb5f2fa2d",
+      "commit": "6d412a780fa894a832f62e8b6a92b5b7d57368c4",
       "license": "MIT (Microsoft TRELLIS.2's CuMesh)"
     },
     "upstream": {
@@ -36,8 +36,8 @@
   "patches": {
     "script": "code/release/wheels/cumesh/patch_cumesh_win.py",
     "applied_to": "nothing at build time: the fork's commit is built as committed; the hunks are its commits' contents, and `patch_cumesh_win.py check` holds the commit equal to upstream + cubvh + the hunks",
-    "check": "equal: upstream 12289e106 + cubvh ce92267a2 + 62 hunks, file by file (README.md aside); eigen's link at e63d9f6cc",
-    "why": "the version (0.0.1.post7+cu128torch2.8) and no torch pin; cuBVH's build without Python's lock; cuBVH's card copy on demand (upload=False builds on the CPU only; upload(), release_device(), on_device; the queries upload first); fill_holes' chain in less card memory with the same tables bit for bit (get_edges: a DoubleBuffer sort, outputs of their exact length, its scratch freed; get_boundary_info and get_manifold_boundary_adjacency: counting iterators and exact outputs; fill_holes: the tables it no longer reads freed before the mesh buffers are extended), on upstream's stream handling; the ray-stab's inside test with an any-hit traversal (the same verdicts bit for bit); cuBVH's tree built on several threads (the same tree byte for byte); the ray-stab's inside test for any subset of a call's points (raystab_inside: each point's rays seeded from its index in the full query, the same verdicts bit for bit) and an any-hit ray_hits query (equal to ray_trace's hit >= 0); xatlas's chart growing and task scheduler faster (the same atlas byte for byte); Pixal3D's memory edits of remeshing.py (chunked BVH queries and frees, value-neutral). Upstream's own Windows build (setup.py since f149d59) as it is",
+    "check": "equal: upstream 12289e106 + cubvh ce92267a2 + 82 hunks, file by file (README.md aside); eigen's link at e63d9f6cc",
+    "why": "the version (0.0.1.post8+cu128torch2.8) and no torch pin; cuBVH's build without Python's lock; cuBVH's card copy on demand (upload=False builds on the CPU only; upload(), release_device(), on_device; the queries upload first); fill_holes' chain in less card memory with the same tables bit for bit (get_edges: a DoubleBuffer sort, outputs of their exact length, its scratch freed; get_boundary_info and get_manifold_boundary_adjacency: counting iterators and exact outputs; fill_holes: the tables it no longer reads freed before the mesh buffers are extended), on upstream's stream handling; the ray-stab's inside test with an any-hit traversal (the same verdicts bit for bit); cuBVH's tree built on several threads (the same tree byte for byte); the ray-stab's inside test for any subset of a call's points (raystab_inside: each point's rays seeded from its index in the full query, the same verdicts bit for bit) and an any-hit ray_hits query (equal to ray_trace's hit >= 0); xatlas's chart growing and task scheduler faster (the same atlas byte for byte); simplify's locked vertices (the mesh's first locked_vertices vertices kept as they are; none locked: the same mesh as before); Pixal3D's memory edits of remeshing.py (chunked BVH queries and frees, value-neutral). Upstream's own Windows build (setup.py since f149d59) as it is",
     "hunks": [
       {
         "id": "pyproject-no-torch-pin",
@@ -47,7 +47,7 @@
       {
         "id": "local-version",
         "file": "pyproject.toml",
-        "commit": "xatlas: the chart growing and the task scheduler faster, the same atlas (post7; before it: the ray-stab's inside test for any subset of a call's points, post6)"
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are (post8; before it: xatlas's chart growing and task scheduler faster, post7)"
       },
       {
         "id": "gitignore-vs",
@@ -348,6 +348,106 @@
         "id": "xatlas-grid-and-scheduler-12",
         "file": "third_party/xatlas/xatlas.cpp",
         "commit": "xatlas: a chart's boundary grid built once per edge set (only its used cells cleared, each cell's tail kept, the edges' cells kept for the self-check, piecewise parameterization's few-edge checks without the cell lists) and the task scheduler waking one worker a task and sleeping instead of spinning in wait(), the same atlas byte for byte; version 0.0.1.post7+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-1",
+        "file": "cumesh/cumesh.py",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-2",
+        "file": "cumesh/cumesh.py",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-3",
+        "file": "cumesh/cumesh.py",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-4",
+        "file": "cumesh/cumesh.py",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-5",
+        "file": "src/cumesh.h",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-6",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-7",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-8",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-9",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-10",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-11",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-12",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-13",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-14",
+        "file": "src/simplify.cu",
+        "commit": "simplify: beside locked vertices an edge of infinite cost - two locked vertices, or a collapse that would turn a face over - is not collapsed at an infinite threshold either, so a target the unlocked faces cannot give ends the loop with the mesh whole instead of with faces turned over"
+      },
+      {
+        "id": "simplify-locked-vertices-15",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-16",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-17",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-18",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-19",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+      },
+      {
+        "id": "simplify-locked-vertices-20",
+        "file": "src/simplify.cu",
+        "commit": "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
       }
     ],
     "structure": [
@@ -489,7 +589,7 @@
     "DISTUTILS_USE_SDK": "1",
     "FORCE_CUDA": "1",
     "TORCH_CUDA_ARCH_LIST": "6.1;7.0;7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX",
-    "MAX_JOBS": "8"
+    "MAX_JOBS": "4"
   },
   "build_command": "python -m pip wheel <patched export> --no-deps --no-build-isolation -v -w <out>  (inside vcvars64; driver: code/release/wheels/cumesh/build_cumesh_win.py)",
   "runtime_requirements": {
@@ -502,7 +602,7 @@
   },
   "wheel_files": 13,
   "wheel_license_files": [
-    "cumesh-0.0.1.post7+cu128torch2.8.dist-info/licenses/LICENSE"
+    "cumesh-0.0.1.post8+cu128torch2.8.dist-info/licenses/LICENSE"
   ],
   "build_log": "release\\cache\\wheels\\logs\\cumesh-build.log"
 }
