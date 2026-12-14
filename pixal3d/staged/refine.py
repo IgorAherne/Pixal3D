@@ -22,7 +22,8 @@ reduction to the prop's budget) and gives it back as the given shape of the mode
 does not show the model, the Keep step makes the surface of the given's own triangles, and the reduction here leaves
 them as they are - so a kept side stays what it was, pass after pass, at the detail surface's density (four million
 faces at 1536 carry the refiner's creases; two million lose a tenth of them, and a uniform reduction of a kept side
-wears it away a little more every pass).
+wears it away a little more every pass). The caller's reduction leaves them as they are too, where they are its
+working mesh's own: a kept side of the working mesh is the working mesh it was.
 """
 
 from __future__ import annotations

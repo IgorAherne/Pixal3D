@@ -542,12 +542,13 @@ def own_vertices(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: 
     """The kept surface with, where it is wholly one surface's (shown 1 or 0 in its cell of the weight's grid and in
     every cell beside it), that surface's own vertices: each vertex there merged onto the nearest corner of its
     nearest triangle of that surface, the triangles that collapse dropped, those left over one corner triple kept as
-    many times as their orientations do not cancel. So that side comes out as the surface's own vertices and, mostly,
-    its own triangles at its own density - the marching cubes' fine triangles there would have the reductions after
-    this choose other vertices than its own - and it stays closed: merging vertices and dropping what collapses or
-    cancels takes no edge out of a pair. A vertex whose triangle would turn over is not merged. The triangles that are
-    the given surface's own (its three welded corners, wound as the kept surface runs) come first, and their count
-    is the third answer."""
+    many times as their orientations do not cancel. So that side comes out as the surface's own vertices and its own
+    triangles at its own density - the marching cubes' fine triangles there would have the reductions after this
+    choose other vertices than its own - and it stays closed: merging vertices and dropping what collapses or cancels
+    takes no edge out of a pair. A vertex whose triangle would turn over is not merged. Where the merge left other
+    triangles over the given surface's vertices than its own (a quad's other diagonal, mostly: along its creases
+    they notch them), its own go in their place (`_own_patches`). The triangles that are the given surface's own (its
+    three welded corners, wound as the kept surface runs) come first, and their count is the third answer."""
     device = weight.device
     points = torch.as_tensor(vertices, dtype=torch.float64, device=device)
     rows = torch.as_tensor(faces, dtype=torch.long, device=device)
@@ -577,8 +578,9 @@ def own_vertices(surfaces: tuple[Surface, Surface], weight: torch.Tensor, grid: 
         target[stay] = stay
     else:
         raise RuntimeError(f"triangles of the kept surface still turn over after {FLIP_ROUNDS} rounds")
-    rows = torch.cat((rows, _netted(mapped[live])))
-    own = _among(rows, surfaces[1].welded()[1], given_base)
+    triangles = surfaces[1].welded()[1]
+    rows = _own_patches(torch.cat((rows, _netted(mapped[live]))), triangles, given_base)
+    own = _among(rows, triangles, given_base)
     rows = rows[torch.argsort((~own).to(torch.int8), stable=True)]
     used, rows = torch.unique(rows, return_inverse=True)
     return places[used].cpu().numpy(), rows.cpu().numpy(), int(own.sum())
@@ -597,6 +599,63 @@ def _among(rows: torch.Tensor, triangles: torch.Tensor, base: int) -> torch.Tens
     known[group[:len(triangles)]] = True
     found[candidates] = known[group[len(triangles):]]
     return found
+
+
+def _own_patches(rows: torch.Tensor, triangles: torch.Tensor, base: int) -> torch.Tensor:
+    """The triangles `rows` [N, 3] with the given surface's own (`triangles` [T, 3], rows of its welded vertices,
+    which the corners from `base` on are) in the place of others over its vertices, patch by patch: the others, and
+    the surface's own that are missing over the same vertices, fall into patches by the edges they share; where a
+    patch's two halves have the same border - every edge run the same way as often, or every one the other way (then
+    the surface's own are turned over to run as the kept surface does) - they cover the same piece of it, and the
+    surface's own take the others' place. So no edge loses its pair: the surface stays closed. A patch whose halves'
+    borders differ (one that reaches vertices the merge held back, a pinch) stays as it is."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    over = (rows >= base).all(1)
+    others = (over & ~_among(rows, triangles, base)).nonzero().squeeze(1)
+    used = torch.zeros(int(triangles.max()) + 1 if len(triangles) else 0, dtype=torch.bool, device=rows.device)
+    used[rows[over] - base] = True
+    missing = triangles[used[triangles].all(1)] if len(others) else triangles[:0]
+    missing = missing[~_among(missing, rows[over] - base, 0)]
+    missing = missing[(missing[:, 0] != missing[:, 1]) & (missing[:, 1] != missing[:, 2])
+                      & (missing[:, 2] != missing[:, 0])]
+    if not len(others) or not len(missing):
+        return rows
+    nodes = torch.cat((rows[others] - base, missing))
+    theirs = torch.arange(len(nodes), device=rows.device) >= len(others)
+    # every triangle's three edges as they run: the edge (lower end, higher end), and +1 where it runs upwards
+    start, end = nodes.T.reshape(-1), nodes[:, [1, 2, 0]].T.reshape(-1)
+    edge = torch.minimum(start, end) * len(used) + torch.maximum(start, end)
+    run = torch.where(start < end, 1, -1)
+    of = torch.arange(len(nodes), device=rows.device).repeat(3)
+    order = torch.argsort(edge)
+    beside = (edge[order][1:] == edge[order][:-1]).nonzero().squeeze(1)
+    pairs = torch.stack((of[order][beside], of[order][beside + 1])).cpu().numpy()
+    count, patch = connected_components(
+        coo_matrix((np.ones(pairs.shape[1], dtype=np.int8), pairs), shape=(len(nodes),) * 2), directed=False)
+    patch = torch.from_numpy(patch).to(rows.device).long()
+    # each patch's border, of either half: per edge, how often it is run upwards less how often downwards
+    edges, which = torch.unique(torch.stack((patch[of], edge), 1), dim=0, return_inverse=True)
+    border = torch.zeros(2, len(edges), dtype=torch.long, device=rows.device)
+    border[0].index_add_(0, which[~theirs[of]], run[~theirs[of]])
+    border[1].index_add_(0, which[theirs[of]], run[theirs[of]])
+    alike = torch.ones(count, dtype=torch.bool, device=rows.device)
+    opposite, bordered = alike.clone(), ~alike
+    alike[edges[border[0] != border[1], 0]] = False
+    opposite[edges[border[0] != -border[1], 0]] = False
+    bordered[edges[border[0] != 0, 0]] = True
+    both = torch.zeros(2, count, dtype=torch.bool, device=rows.device)
+    both[0, patch[~theirs]] = True
+    both[1, patch[theirs]] = True
+    same = both.all(0) & bordered & (alike | opposite)
+    back = same[patch[theirs]]
+    own = missing[back]
+    turned = ~alike[patch[theirs]][back]
+    own[turned] = own[turned][:, [0, 2, 1]]
+    stay = torch.ones(len(rows), dtype=torch.bool, device=rows.device)
+    stay[others[same[patch[~theirs]]]] = False
+    return torch.cat((rows[stay], own + base))
 
 
 # Rounds of vertices kept back from merging where a triangle would turn over: holding one back can turn its
