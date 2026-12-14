@@ -43,7 +43,9 @@ class PropRequest:
     resolution: int                 # 1024 | 1536
     multi: bool                     # True: two or more views (the multi-view networks)
     sampler_params: dict            # {"ss": {...}, "shape": {...}, "tex": {...}}: steps, guidance_strength,
-    #                                 guidance_rescale, rescale_t; laid over the pipeline file's own
+    #                                 guidance_rescale, rescale_t; laid over the pipeline file's own. Optionally
+    #                                 "hi3d": {"steps"} (each pass's scheduler updates: hi3d.steps_of) and "direct3d":
+    #                                 {"steps"} (each stage's, over its checkpoint's sampling: direct3d.sampling_of)
     max_num_tokens: int = 49152
     request_hash: str = ""          # the caller's hash of everything that defines the result; "" = never resumed
     payload: Any = None             # the caller's own object, handed back to the hooks untouched

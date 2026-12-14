@@ -224,12 +224,19 @@ def condition(encoder: Any, picture: Any, sizes: list[int]) -> dict[str, torch.T
         return {f"c{size}": encoder(pixels, size) for size in sizes}
 
 
+def sampling_of(request: Any, config: dict) -> dict:
+    """A stage's config with the request's sampler_params["direct3d"] (its "steps") laid over the checkpoint's
+    sampling; the config itself where the request names none."""
+    asked = request.sampler_params.get("direct3d") or {}
+    return {**config, "sampling": {**config["sampling"], **asked}} if asked else config
+
+
 def sample(denoiser: Any, coords: torch.Tensor, context: torch.Tensor, generator: torch.Generator, stage: int,
            config: dict, tick: Any, *, exact: bool) -> torch.Tensor:
-    """The stage's signed distances on its tokens [N, patch^3] (the x0 sampler, the checkpoint's steps and guidance);
-    `tick(step, steps)` after every step. Off the exact path (`exact`: the checkpoint's own arithmetic, kept bit for
-    bit) a step outside the guidance interval, where the guidance scale is 1, skips the unconditional forward, which
-    only adds rounding there (3 of the 15 steps)."""
+    """The stage's signed distances on its tokens [N, patch^3] (the x0 sampler, config["sampling"]'s steps and
+    guidance); `tick(step, steps)` after every step. Off the exact path (`exact`: the checkpoint's own arithmetic, kept
+    bit for bit) a step outside the guidance interval, where the guidance scale is 1, skips the unconditional forward,
+    which only adds rounding there (3 of the checkpoint's 15 steps)."""
     from direct3d.schedulers import sample_x0
 
     with torch.autocast("cuda", dtype=cards.DTYPE):
@@ -351,7 +358,7 @@ def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Te
          generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
     """One stage's sampling and extraction on the tokens `coords` (on the card). The sampling borrows the forward's
     page-locked RAM from the store and gives it back as it ends, whichever way."""
-    config = ctx.engine.direct3d_stages[stage]
+    config = sampling_of(prop.req, ctx.engine.direct3d_stages[stage])
     context = ctx.take(prop, "d3d_cond")[f"c{config['image_size']}"]
     denoiser = _parts()._network(ctx, NETWORKS[stage])
     denoiser.lean_rows = TIGHT_LEAN_ROWS if mode != "normal" else LEAN_ROWS

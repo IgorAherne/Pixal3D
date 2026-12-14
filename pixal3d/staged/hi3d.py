@@ -43,7 +43,8 @@ from .refine import half_turn
 STRUCTURES = (64, 128, 192)                 # each pass's structure grid; the decoder extracts at 8x
 BUDGETS = (80_000, 90_000, 110_000)         # the voxels a pass takes at most (sparc3d's PASS_BUDGETS)
 PASSES = {1024: 2, 1536: 3}                 # the request's resolution -> Hi3D's passes
-STEPS = 25                                  # scheduler updates a pass (the checkpoint's scheduler_config)
+STEPS = 25                                  # scheduler updates a pass (the checkpoint's scheduler_config) where the
+#                                             request names none (steps_of)
 SAMPLE_PARTS = ("hi3d_p1", "hi3d_p2", "hi3d_p3")
 DECODE_PARTS = ("hi3d_d1", "hi3d_d2", "hi3d_d3")
 PARTS = ("hi3d_cond", *[part for pair in zip(SAMPLE_PARTS, DECODE_PARTS) for part in pair])
@@ -560,12 +561,17 @@ def _kv_cache_fits(ctx: Any, voxels: int) -> bool:
     return held + voxels * SAMPLE_KIB_PER_VOXEL / 1024 + KV_CACHE_MIB + KV_CACHE_SLACK_MIB <= cap
 
 
+def steps_of(request: Any) -> int:
+    """The scheduler updates of each of the request's passes: its sampler_params["hi3d"]["steps"], else STEPS."""
+    return int((request.sampler_params.get("hi3d") or {}).get("steps", STEPS))
+
+
 def sample(transformer: Any, steps: Any, cond_tokens: torch.Tensor, coords: torch.Tensor, index: int, total: int,
-           generator: torch.Generator, device: str, tick: Any, kv_cache: bool = False
+           generator: torch.Generator, device: str, tick: Any, kv_cache: bool = False, count: int = STEPS
            ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pass `index`'s latents on the voxels `coords` [N, 3]: (coords [N, 4], feats [N, 32] float32) on the CPU.
-    `tick(step, steps)` after every scheduler update; `kv_cache`: the blocks keep the context's K/V through the pass
-    (_kv_cache_fits)."""
+    """Pass `index`'s latents on the voxels `coords` [N, 3]: (coords [N, 4], feats [N, 32] float32) on the CPU, in
+    `count` updates of the scheduler `steps`. `tick(step, steps)` after every update; `kv_cache`: the blocks keep the
+    context's K/V through the pass (_kv_cache_fits)."""
     from sparc3d.nn import accel
 
     accelerate(device)
@@ -573,7 +579,7 @@ def sample(transformer: Any, steps: Any, cond_tokens: torch.Tensor, coords: torc
     pipe.progress_callback = lambda event: tick(event.step, event.num_inference_steps)
     accel.KV_CACHE = bool(kv_cache)
     try:
-        latents = pipe._sample_latents(transformer, cond_tokens, coords, STRUCTURES[index], STEPS, generator,
+        latents = pipe._sample_latents(transformer, cond_tokens, coords, STRUCTURES[index], count, generator,
                                        pass_index=index, num_passes=total)
     finally:
         accel.KV_CACHE = False
@@ -631,7 +637,7 @@ def _sample(ctx: Any, prop: Any, mode: str, index: int) -> None:
     coords, feats = sample(transformer, ctx.engine.hi3d_scheduler, ctx.take(prop, "hi3d_cond")["c"], coords,
                            rung(prop.req, index), passes(prop.req), generator, ctx.device,
                            _parts()._steps(ctx, prop, SAMPLE_PARTS[index], mode),
-                           kv_cache=_kv_cache_fits(ctx, int(coords.shape[0])))
+                           kv_cache=_kv_cache_fits(ctx, int(coords.shape[0])), count=steps_of(prop.req))
     store.put_small(prop.id, "hi3d_lat", {"coords": coords, "feats": feats})
     store.put_small(prop.id, "hi3d_rng", {"state": generator.get_state()})
 
