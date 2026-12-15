@@ -413,14 +413,7 @@ def _quadric(vertices: np.ndarray, faces: np.ndarray, target: int) -> tuple[np.n
     process, where its tables stay (_Quadrics)."""
     if len(faces) <= target:
         return np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int64)
-    import pyfqmr
-
-    simplifier = pyfqmr.Simplify()
-    simplifier.setMesh(np.ascontiguousarray(vertices, dtype=np.float64), np.ascontiguousarray(faces, dtype=np.int64))
-    simplifier.simplify_mesh(target_count=target, aggressiveness=5, preserve_border=True, verbose=False)
-    fewer_vertices, fewer_faces, _ = simplifier.getMesh()
-    return (np.ascontiguousarray(fewer_vertices, dtype=np.float64),
-            np.ascontiguousarray(fewer_faces, dtype=np.int64))
+    return quadric_worker.quadric(vertices, faces, target)
 
 
 def _rows(points: np.ndarray) -> np.ndarray:
