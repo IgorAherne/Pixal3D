@@ -18,6 +18,7 @@ from typing import Any
 import torch
 
 from .direct3d_cards import Kernels, kernels
+from .store import release_freed_ram
 
 MIB = 1 << 20
 
@@ -111,17 +112,26 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
     """What a stage of the tokens `coords` is foreseen to lack, or None where it fits: room on the card (card_mib); in
     RAM, its forward's page-locked bytes within what the store can lend - less what loading the stage's network will
     leave in the process where it is still to load (`loading`), so that a plan made before the load and the stage's
-    own judgement after it see the same room."""
+    own judgement after it see the same room. RAM that looks short is looked at again once the heap this process has
+    freed is given back (store.release_freed_ram): only then, so a stage that fits pays nothing for it."""
     tokens = coords.shape[0]
     cap, needed = card_mib(ctx), sample_mib(tokens, kernels(ctx.device), largest_window(coords, config))
     if cap is not None and needed > cap:
         return Lack("card", needed, cap)
-    room, own = ctx.store.pinned_limit()
-    room -= STAGE_LOAD_RAM_MIB * MIB if loading else 0
     needed = host_bytes(config, tokens)
+    room, own = ram_room(ctx, loading)
+    if needed > room and release_freed_ram():
+        room, own = ram_room(ctx, loading)      # the heap freed since the batch began, given back, looked at again
     if needed > room:
         return Lack("ram", needed / MIB, max(room, 0) / MIB, own)
     return None
+
+
+def ram_room(ctx: Any, loading: bool) -> tuple[int, bool]:
+    """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit), less what loading its network
+    will leave in the process where it is still to load."""
+    room, own = ctx.store.pinned_limit()
+    return room - (STAGE_LOAD_RAM_MIB * MIB if loading else 0), own
 
 
 # ---- the model's counts (each one function: the engine's checks stand fakes in for them) -----------------------

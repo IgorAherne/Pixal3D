@@ -29,13 +29,16 @@ working mesh's own: a kept side of the working mesh is the working mesh it was.
 from __future__ import annotations
 
 import concurrent.futures
+import subprocess
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
-from . import unseen
+from . import quadric_worker, unseen
 
 GEOMETRIES = ("hi3d", "direct3d")           # the geometries whose shape is a refiner's mesh (types.GEOMETRIES)
 CLOSED = frozenset(GEOMETRIES)              # ... and whose mesh is one closed surface (DecodedMesh.closed)
@@ -237,8 +240,9 @@ def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0)
     gigabyte of RAM; the pieces' borders are left at their density, for the next reduction. The held faces count
     against the target and the rest gets what is left, at least a quarter of it (a given shape that fills the target
     leaves the model over it by as much). Where a seam does not come back whole, the mesh is reduced without the held
-    faces (and as one where even the pieces do not join). Python's lock is held meanwhile: a kept surface of 10.7 M
-    faces to 4 M takes about 24 s. (The vertices, the faces with the held ones first, how many are held.)"""
+    faces (and as one where even the pieces do not join). pyfqmr runs in a process of its own (_Quadrics): a kept
+    surface of 10.7 M faces to 4 M takes about 24 s. (The vertices, the faces with the held ones first, how many are
+    held.)"""
     faces = np.asarray(faces)
     if held:
         faces, held = _seam_held(faces, held)
@@ -248,13 +252,16 @@ def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0)
     pinched, parts = _pieces(vertices, faces[held:])
     goals = [max(1, round((want - len(pinched)) * len(part) / max(len(faces) - held - len(pinched), 1)))
              for part in parts]
-    joined, out, border = _joined(vertices, [faces[:held], pinched, *parts], [None, None, *goals])
-    if _open_edges(out, among=border):
+    with _Quadrics() as quadric:
+        joined, out, border = _joined(vertices, [faces[:held], pinched, *parts], [None, None, *goals], quadric)
+        whole = not _open_edges(out, among=border)
+        if not whole and not held:
+            joined, out = quadric(vertices, faces, target)
+    if not whole:
         print(f"[REFINE] a seam of the reduction ({held:,} kept faces, {len(parts)} pieces) did not come back "
               f"whole: the mesh is reduced {'without them' if held else 'as one'}", flush=True)
         if held:
             return reduced(vertices, faces, target)
-        joined, out = _quadric(vertices, faces, target)
     return joined, out, held
 
 
@@ -301,10 +308,10 @@ def _pieces(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, list[n
     return faces[pinched], np.array_split(free, -(-len(free) // CHUNK_FACES))
 
 
-def _joined(vertices: np.ndarray, pieces: list[np.ndarray], goals: list[int | None]) -> tuple:
-    """The pieces each reduced to its goal by pyfqmr with its border held (None: as it is), and joined again: a
-    border point comes back from pyfqmr bit for bit, so the pieces meet at equal points. (The points, the faces in the
-    pieces' order, the points on a border between pieces.)"""
+def _joined(vertices: np.ndarray, pieces: list[np.ndarray], goals: list[int | None], quadric: _Quadrics) -> tuple:
+    """The pieces each reduced to its goal by pyfqmr (`quadric`) with its border held (None: as it is), and joined
+    again: a border point comes back from pyfqmr bit for bit, so the pieces meet at equal points. (The points, the
+    faces in the pieces' order, the points on a border between pieces.)"""
     owners = np.zeros(len(vertices), dtype=np.int64)
     for piece in pieces:
         owners[np.unique(piece)] += 1
@@ -314,7 +321,7 @@ def _joined(vertices: np.ndarray, pieces: list[np.ndarray], goals: list[int | No
             continue
         used, local = np.unique(piece, return_inverse=True)
         local = local.reshape(-1, 3)
-        points, triangles = (vertices[used], local) if goal is None else _quadric(vertices[used], local, goal)
+        points, triangles = (vertices[used], local) if goal is None else quadric(vertices[used], local, goal)
         rows.append(np.asarray(points, dtype=np.float64))
         faces.append(triangles + base)
         base += len(points)
@@ -353,8 +360,57 @@ def _edge_keys(faces: np.ndarray, width: int) -> np.ndarray:
     return edges[:, 0] * width + edges[:, 1]
 
 
+class _Quadrics:
+    """pyfqmr's reductions (_quadric), one after the other, in a process of its own (quadric_worker.py), which takes
+    pyfqmr's tables with it when it ends: in this process they would outlive the reduction. Where that process cannot
+    start or breaks off, the reductions run here (the log says so)."""
+
+    def __enter__(self) -> _Quadrics:
+        try:
+            self._child: subprocess.Popen | None = subprocess.Popen(
+                [sys.executable, "-I", str(Path(quadric_worker.__file__))], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as error:
+            self._child = None
+            print(f"[REFINE] the reduction runs in this process ({error})", flush=True)
+        return self
+
+    def __call__(self, vertices: np.ndarray, faces: np.ndarray, target: int) -> tuple[np.ndarray, np.ndarray]:
+        child = self._child
+        if child is None or len(faces) <= target:
+            return _quadric(vertices, faces, target)
+        try:
+            for array in (np.array([target], dtype=np.int64), np.asarray(vertices, dtype=np.float64),
+                          np.asarray(faces, dtype=np.int64)):
+                quadric_worker.send(child.stdin, array)
+            child.stdin.flush()
+            fewer_vertices, fewer_faces = quadric_worker.receive(child.stdout), quadric_worker.receive(child.stdout)
+            if fewer_vertices is None or fewer_faces is None:
+                raise EOFError(f"it ended with code {child.wait()}")
+            return fewer_vertices, fewer_faces
+        except (OSError, EOFError, ValueError) as error:
+            print(f"[REFINE] the reduction's own process broke off ({error}): it runs in this process", flush=True)
+            self.__exit__()
+            return _quadric(vertices, faces, target)
+
+    def __exit__(self, *_: Any) -> None:
+        child, self._child = self._child, None
+        if child is not None:
+            for stream in (child.stdin, child.stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
 def _quadric(vertices: np.ndarray, faces: np.ndarray, target: int) -> tuple[np.ndarray, np.ndarray]:
-    """pyfqmr's reduction to about `target` faces (none when it has no more), its open borders held."""
+    """pyfqmr's reduction to about `target` faces (none when it has no more), its open borders held - in this
+    process, where its tables stay (_Quadrics)."""
     if len(faces) <= target:
         return np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int64)
     import pyfqmr
