@@ -329,7 +329,8 @@ def _warm_hi3d(device: Any) -> int:
     calls = 0
     with torch.no_grad():
         g = torch.Generator(device=device).manual_seed(0)
-        if int8.policy() is not None and int8.available(device):
+        # (below sm_80 Hi3D's linears run on the old cards' GEMMs, staged/hi3d.OldCardGemms: no Triton GEMM to compile)
+        if int8.policy() is not None and int8.available(device) and int8mm.gemm_path() == "triton":
             int8_linear.install(int8mm)
             rules = int8_linear.POLICIES[int8_linear.DEFAULT_POLICY]
             layers = {"qkv": (2112, 6336), "out": (2112, 2112)}

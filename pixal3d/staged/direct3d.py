@@ -290,12 +290,16 @@ def too_large(stage: int, count: int, lack: memory.Lack) -> str:
 def gave_way_words(stage: int, lack: memory.Lack | None, surface: bool = False) -> str:
     """Why a stage was given up, for the artist (the launcher's warning shows them): what it needed and what was
     free, or that it ran out of video memory as it ran - in its surface (`surface`: sampled, and no try of
-    `_surface` could make it) or in its sampling."""
+    `_surface` could make it) or in its sampling. RAM this process holds itself (`lack.own`) is not freed by closing
+    other programs, but by starting the app again."""
     if surface:
         return (f"Direct3D-V3's {stage} level was sampled, but its surface did not fit the video memory or the RAM "
                 f"left: close other programs and refine again.")
     if lack is None:
         return f"Direct3D-V3's {stage} level ran out of video memory: close other programs and refine again."
+    if lack.own:
+        return (f"Direct3D-V3's {stage} level needed {lack.words()} within the 3D tool's share of the PC's RAM: "
+                f"restart Spellcast3D and refine again.")
     return f"Direct3D-V3's {stage} level needed {lack.words()}: close other programs and refine again."
 
 

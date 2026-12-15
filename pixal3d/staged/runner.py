@@ -36,6 +36,7 @@ from typing import Any, Callable
 import torch
 
 from . import refine
+from .store import release_freed_ram
 from .types import PARTS, BatchBroken, Cancelled, Event, FinishSteps, PropFailed, PropRequest
 
 MODES = ("normal", "tight", "uncapped")
@@ -261,7 +262,7 @@ class StagedRunner:
         return {prop.id: self._report(prop) for prop in self.props}
 
     def _settle(self) -> tuple[str, str, str] | None:
-        """Give the card and the work folder back between batches.
+        """Give the card, the work folder and the freed RAM back between batches.
 
         The work between two prop-parts - asking the store for the next inputs, sending them, dropping a group's
         networks, emptying the folder - belongs to no prop, and on a PC that has run out of room it is where a
@@ -286,6 +287,7 @@ class StagedRunner:
             if ctx.loader.capped():
                 ctx.loader.clear_cap()
             ctx.store.flush()
+            release_freed_ram()         # the batch's freed heap would otherwise count against the next one's RAM
         except (BatchBroken, KeyboardInterrupt, SystemExit, GeneratorExit):
             raise
         except BaseException as exc:

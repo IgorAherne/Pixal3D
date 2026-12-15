@@ -89,10 +89,13 @@ def beside(ctx: Any, tokens: int) -> bool:
 
 @dataclass(frozen=True)
 class Lack:
-    """What a stage is foreseen to lack: "card" (video memory) or "ram" (the forward's page-locked RAM), in MiB."""
+    """What a stage is foreseen to lack: "card" (video memory) or "ram" (the forward's page-locked RAM), in MiB;
+    `own`: the RAM was held back by the share of the PC's RAM this process may take (PropStore.pinned_limit), not
+    taken by other programs."""
     by: str
     needed_mib: float
     free_mib: float
+    own: bool = False
 
     @property
     def what(self) -> str:
@@ -113,10 +116,11 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
     cap, needed = card_mib(ctx), sample_mib(tokens, kernels(ctx.device), largest_window(coords, config))
     if cap is not None and needed > cap:
         return Lack("card", needed, cap)
-    room = ctx.store.pinned_room() - (STAGE_LOAD_RAM_MIB * MIB if loading else 0)
+    room, own = ctx.store.pinned_limit()
+    room -= STAGE_LOAD_RAM_MIB * MIB if loading else 0
     needed = host_bytes(config, tokens)
     if needed > room:
-        return Lack("ram", needed / MIB, max(room, 0) / MIB)
+        return Lack("ram", needed / MIB, max(room, 0) / MIB, own)
     return None
 
 

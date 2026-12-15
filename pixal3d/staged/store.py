@@ -116,6 +116,38 @@ def ram_defaults() -> tuple[int, int]:
     return min(768, total // 20 // MIB), 256
 
 
+def _malloc_trim() -> Callable[[int], int] | None:
+    """glibc's malloc_trim, or None where the C runtime has none (Windows, musl)."""
+    if os.name == "nt":
+        return None
+    try:
+        return getattr(ctypes.CDLL(None), "malloc_trim", None)
+    except OSError:
+        return None
+
+
+_TRIM = _malloc_trim()
+RELEASE_NOTED = 256 * MIB           # a release of at least this much is logged
+
+
+def release_freed_ram() -> int:
+    """Give the system back the heap memory this process has freed; returns how far its resident memory fell.
+
+    glibc keeps what Python, numpy and torch free in its arenas, where it still counts as this process's own (the
+    share pinned_room allows) until a later allocation reuses it - after a 3D model's finish, gigabytes; malloc_trim
+    hands those pages back, in milliseconds. Elsewhere nothing is done: Windows' heap decommits freed pages itself."""
+    if _TRIM is None:
+        return 0
+    process = psutil.Process()
+    before, began = process.memory_info().rss, time.perf_counter()
+    _TRIM(0)
+    fell = before - process.memory_info().rss
+    if fell >= RELEASE_NOTED:
+        print(f"[RAM] {fell / GIB:.1f} GB of freed memory given back to the system "
+              f"({time.perf_counter() - began:.2f} s)", flush=True)
+    return fell
+
+
 def _free_bytes(folder: Path) -> int:
     """Free bytes on the drive of a folder."""
     return int(shutil.disk_usage(folder).free)
@@ -582,8 +614,13 @@ class PropStore:
         """Bytes of page-locked RAM a part may borrow now: what the PC has available beyond RAM_FLOOR, and no more
         than keeps this process within PROCESS_RAM_SHARE of the PC's RAM (on a 16 GB PC 8 GB, beside the hub, the
         browser and Windows). What is lent already is in the process's count."""
+        return self.pinned_limit()[0]
+
+    def pinned_limit(self) -> tuple[int, bool]:
+        """(pinned_room, whether this process's own share bound it rather than the RAM the PC has available)."""
         process = psutil.Process().memory_info().rss
-        return max(0, min(ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process))
+        pc, share = ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process
+        return max(0, min(pc, share)), share < pc
 
     def lend_pinned(self, nbytes: int) -> torch.Tensor:
         """A page-locked uint8 buffer of exactly `nbytes` for a part's own use while it runs, until give_back(buffer)
