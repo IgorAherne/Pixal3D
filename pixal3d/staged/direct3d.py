@@ -361,12 +361,12 @@ def cond(ctx: Any, prop: Any, mode: str) -> None:
 def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Tensor,
          generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
     """One stage's sampling and extraction on the tokens `coords` (on the card). The sampling borrows the forward's
-    page-locked RAM from the store and gives it back as it ends, whichever way."""
+    page-locked RAM from the store (memory.lend) and gives it back as it ends, whichever way."""
     config = sampling_of(prop.req, ctx.engine.direct3d_stages[stage])
     context = ctx.take(prop, "d3d_cond")[f"c{config['image_size']}"]
     denoiser = _parts()._network(ctx, NETWORKS[stage])
     denoiser.lean_rows = TIGHT_LEAN_ROWS if mode != "normal" else LEAN_ROWS
-    host = denoiser.host_buffer = ctx.store.lend_pinned(memory.host_bytes(config, coords.shape[0]))
+    host = denoiser.host_buffer = memory.lend(ctx, memory.host_bytes(config, coords.shape[0]))
     try:
         with torch.inference_mode():
             sdf = sample(denoiser, coords, context, generator, stage, config, _parts()._steps(ctx, prop, part, mode),

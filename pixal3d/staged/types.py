@@ -189,8 +189,8 @@ class FinishSteps:
     A part before "finish" may return steps too (a refiner's reduction of its mesh, refine.hand_over): they run while
     the part's next props do, and are over before the part ends - the prop's next part sees what it would have seen
     had they run inside the part; `result` then only stores what they made, and at most one prop of a part is in its
-    steps at once. `ram_bytes` and `ram_beside_bytes` are the most they may still take in RAM in this process and in
-    a helper process, which the memory rules leave aside while they run (direct3d_memory.ram_room)."""
+    steps at once. `ram_bytes` and `helper_ram_bytes` are the most their CPU step may take in RAM, in this process
+    and in a helper process: the memory rules count them as taken while it runs (direct3d_memory.ram_room)."""
     steps: list                     # [("gpu" | "cpu", Callable[[dict], None])]
     state: dict
     result: Callable[[dict], dict]
@@ -198,8 +198,8 @@ class FinishSteps:
     safety_mib: int | None = None   # None: the engine's figure for the last part (parts.FINISH_SAFETY_MIB)
     release: Callable[[dict], None] | None = None     # lets go of what the steps hold on the card (state["card_mib"])
     holds_mib: int = 0              # the most one step keeps on the card, given the room (the hook's estimate)
-    ram_bytes: int = 0              # the most a part's CPU steps may still take in this process's RAM
-    ram_beside_bytes: int = 0       # ... and in a helper process's
+    ram_bytes: int = 0              # the most a part's CPU step takes in this process's RAM
+    helper_ram_bytes: int = 0       # ... and in a helper process's
 
 
 @dataclass

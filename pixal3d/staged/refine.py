@@ -71,8 +71,10 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
     cube; and for a textured prop its dual grid started ahead at the resolution `mesh_encode` is foreseen to settle on
     (`holding_mib`: the refiner's network on the card now, `network`, where the shape encoder will stand).
     The reduction around the kept triangles is CPU work: it is handed back as steps (types.FinishSteps), which the
-    runner runs while the part's next prop takes the card, and which store the mesh when they end (here, as before,
-    with PIXAL3D_REFINE_OVERLAP=off)."""
+    runner runs while the part's next prop takes the card, and which store the mesh when they end; with
+    PIXAL3D_REFINE_OVERLAP=off it runs here, inside the part. Another prop's reduction under way ends first
+    (PartContext.finish_steps): the keep step's RAM never adds to it, nor do two run at once."""
+    ctx.finish_steps(stored=False)
     target = detail_faces(prop.req.resolution)
     held = 0
     if unseen.keeps_unseen(prop.req):
@@ -82,26 +84,27 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
         return None
 
     def reduce(state: dict) -> None:
-        state["made"] = _made(vertices, faces, turned, target, held, None)
+        state["made"] = _made(*state.pop("mesh"), turned, target, held, None)   # (the kept mesh goes with the step)
 
     def put(state: dict) -> dict:
         _stored(ctx, prop, state["made"], holding_mib)
         return {}
 
-    return FinishSteps(steps=[("cpu", reduce)], state={}, result=put, ram_bytes=reduction_ram(len(faces)),
-                       ram_beside_bytes=REDUCE_HELPER_MIB * 2**20)
+    process, helper = reduction_ram(len(faces))
+    return FinishSteps(steps=[("cpu", reduce)], state={"mesh": (vertices, faces)}, result=put, ram_bytes=process,
+                       helper_ram_bytes=helper)
 
 
-# What a reduction of a kept mesh may take in RAM while it runs (FinishSteps.ram_bytes / ram_beside_bytes): this
-# process's pieces and joins as the mesh's faces (1.43 GB for 7.4 M faces measured), and the helper process's tables
-# of one piece (754 MB measured with CHUNK_FACES).
+# What a reduction of a kept mesh takes in RAM at most: in this process its pieces and joins, as the mesh's faces
+# (1.43 GB for 7.4 M faces measured), in its helper process pyfqmr's tables of one piece (754 MB measured with
+# CHUNK_FACES).
 REDUCE_BYTES_PER_FACE = 200
 REDUCE_HELPER_MIB = 800
 
 
-def reduction_ram(faces: int) -> int:
-    """Bytes `reduced` may take in this process for a mesh of `faces` faces (its helper's apart)."""
-    return REDUCE_BYTES_PER_FACE * int(faces)
+def reduction_ram(faces: int) -> tuple[int, int]:
+    """The most `reduced` takes in RAM for a mesh of `faces` faces: (in this process, in its helper process)."""
+    return REDUCE_BYTES_PER_FACE * int(faces), REDUCE_HELPER_MIB * 2**20
 
 
 def _made(vertices: np.ndarray, faces: np.ndarray, turned: bool, target: int, held: int,
