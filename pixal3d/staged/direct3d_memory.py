@@ -114,26 +114,38 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
     """What a stage of the tokens `coords` is foreseen to lack, or None where it fits: room on the card (card_mib); in
     RAM, its forward's page-locked bytes within what the store can lend - less what loading the stage's network will
     leave in the process where it is still to load (`loading`), so that a plan made before the load and the stage's
-    own judgement after it see the same room. RAM that looks short is looked at again once the heap this process has
-    freed is given back (store.release_freed_ram): only then, so a stage that fits pays nothing for it."""
+    own judgement after it see the same room (ram_room: beside another prop's reduction under way, or after it). RAM
+    that looks short is looked at again once the heap this process has freed is given back (store.release_freed_ram):
+    only then, so a stage that fits pays nothing for it."""
     tokens = coords.shape[0]
     cap, needed = card_mib(ctx), sample_mib(tokens, kernels(ctx.device), largest_window(coords, config))
     if cap is not None and needed > cap:
         return Lack("card", needed, cap)
     needed = host_bytes(config, tokens)
-    room, own = ram_room(ctx, loading)
+    room, own = ram_room(ctx, needed, loading)
     if needed > room and release_freed_ram():
-        room, own = ram_room(ctx, loading)      # the heap freed since the batch began, given back, looked at again
+        room, own = ram_room(ctx, needed, loading)
     if needed > room:
         return Lack("ram", needed / MIB, max(room, 0) / MIB, own)
     return None
 
 
-def ram_room(ctx: Any, loading: bool) -> tuple[int, bool]:
+def ram_room(ctx: Any, needed: int, loading: bool = False) -> tuple[int, bool]:
     """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit), less what loading its network
-    will leave in the process where it is still to load."""
+    will leave in the process where it is still to load. While another prop's reduction runs beside the stage, what
+    it may take (PartContext.steps_ram: in this process and in its helper) counts as taken; where the stage's
+    `needed` bytes do not fit beside that, the reduction ends first - its mesh stored - and the stage sees the room it
+    would have seen had the reduction run inside its own part: the overlap never costs a stage its RAM."""
+    load, beside = load_ram(ctx) if loading else 0, ctx.steps_ram()
+    if any(beside):
+        room, own = ctx.store.pinned_limit(*beside)
+        if needed <= room - load:
+            return room - load, own
+        print(f"[D3D] the stage waits for the reduction under way: its {needed / 2**30:.1f} GB of page-locked RAM do "
+              f"not fit beside it", flush=True)
+        ctx.finish_steps()
     room, own = ctx.store.pinned_limit()
-    return room - (load_ram(ctx) if loading else 0), own
+    return room - load, own
 
 
 def load_ram(ctx: Any) -> int:
@@ -141,6 +153,14 @@ def load_ram(ctx: Any) -> int:
     loader and the store have still to make - each says what is due, for they are made once in a process and kept -
     and what the load leaves in the heap beside them."""
     return ctx.loader.staging_due() + ctx.store.slots_due() + STAGE_LOAD_RAM_MIB * MIB
+
+
+def lend(ctx: Any, nbytes: int) -> torch.Tensor:
+    """The stage's page-locked buffer of `nbytes` (PropStore.lend_pinned), asked for once it fits beside another
+    prop's reduction under way, or after it (ram_room): the stage's network may have been loaded since its plan, and
+    the loan must not run out of memory for the overlap where it would not have without it."""
+    ram_room(ctx, nbytes)
+    return ctx.store.lend_pinned(nbytes)
 
 
 # ---- the model's counts (each one function: the engine's checks stand fakes in for them) -----------------------

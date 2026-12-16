@@ -361,12 +361,12 @@ def cond(ctx: Any, prop: Any, mode: str) -> None:
 def _run(ctx: Any, prop: Any, mode: str, part: str, stage: int, coords: torch.Tensor,
          generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
     """One stage's sampling and extraction on the tokens `coords` (on the card). The sampling borrows the forward's
-    page-locked RAM from the store and gives it back as it ends, whichever way."""
+    page-locked RAM from the store (memory.lend) and gives it back as it ends, whichever way."""
     config = sampling_of(prop.req, ctx.engine.direct3d_stages[stage])
     context = ctx.take(prop, "d3d_cond")[f"c{config['image_size']}"]
     denoiser = _parts()._network(ctx, NETWORKS[stage])
     denoiser.lean_rows = TIGHT_LEAN_ROWS if mode != "normal" else LEAN_ROWS
-    host = denoiser.host_buffer = ctx.store.lend_pinned(memory.host_bytes(config, coords.shape[0]))
+    host = denoiser.host_buffer = memory.lend(ctx, memory.host_bytes(config, coords.shape[0]))
     try:
         with torch.inference_mode():
             sdf = sample(denoiser, coords, context, generator, stage, config, _parts()._steps(ctx, prop, part, mode),
@@ -412,23 +412,22 @@ def _surface(ctx: Any, prop: Any, sdf: torch.Tensor, coords: torch.Tensor, stage
 
 
 def _hand_over(ctx: Any, prop: Any, stage: int, vertices: torch.Tensor, faces: torch.Tensor,
-               center: torch.Tensor, factor: torch.Tensor) -> None:
+               center: torch.Tensor, factor: torch.Tensor) -> Any:
     size = getattr(ctx.loader, "size_mib", None)
     held = (size(NETWORKS[stage]) if size is not None else None) or memory.weights_mib(cards.kernels(ctx.device))
     vertices = given_frame(vertices, center, factor)
-    refine.hand_over(ctx, prop, np.ascontiguousarray(vertices.double().cpu().numpy()),
-                     np.ascontiguousarray(faces.long().cpu().numpy()), from_back(prop.req), held,
-                     NETWORKS[stage])
+    return refine.hand_over(ctx, prop, np.ascontiguousarray(vertices.double().cpu().numpy()),
+                            np.ascontiguousarray(faces.long().cpu().numpy()), from_back(prop.req), held,
+                            NETWORKS[stage])
 
 
-def _give_way(ctx: Any, prop: Any, stage: int, before: dict | None, lack: memory.Lack | None) -> None:
+def _give_way(ctx: Any, prop: Any, stage: int, before: dict | None, lack: memory.Lack | None) -> Any:
     """Stage `stage` given up for the memory (`lack`: what was foreseen short; None: it ran out as it ran): the mesh
     of the stage before handed over where there is one (`before`), else the fallback follows (d3d_r1024). The prop's
     notes and one log line say why and which stage's mesh it has."""
     stages = planned(prop)
     kept = stages[stages.index(stage) - 1] if before is not None else None
-    if before is not None:
-        _hand_over(ctx, prop, kept, **before)
+    steps = _hand_over(ctx, prop, kept, **before) if before is not None else None
     store = ctx.store
     notes = store.get_small(prop.id, "notes")
     noted = dict(notes.get("direct3d") or {})
@@ -437,9 +436,10 @@ def _give_way(ctx: Any, prop: Any, stage: int, before: dict | None, lack: memory
     store.put_small(prop.id, "notes", {**notes, "direct3d": noted})
     print(f"[D3D] {prop.id}: {retreat['why']} The {retreat['to']} level is made instead.", flush=True)
     prop.retreated = True
+    return steps
 
 
-def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
+def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> Any:
     """Stage `stage` of the prop's plan. Its tokens: d3d_coords for the first stage, else the stage before's mesh
     voxelized again. It gives way where it has somewhere to go (`way_back`) and is foreseen not to fit at its start or
     ran out of memory once; a stage with nowhere to go foreseen not to fit fails the prop (`too_large`)."""
@@ -461,20 +461,19 @@ def _stage(ctx: Any, prop: Any, mode: str, stage: int) -> None:
         generator.set_state(store.get_small(prop.id, "d3d_rng")["state"])
     lack = memory.shortfall(ctx, coords, config, False)
     if way_back(stages, stage) is not None and (lack is not None or mode != "normal"):
-        _give_way(ctx, prop, stage, before, lack)
-        return
+        return _give_way(ctx, prop, stage, before, lack)
     if lack is not None:
         raise _parts().PropFailed(too_large(stage, coords.shape[0], lack), "oom")
     vertices, faces = _run(ctx, prop, mode, part, stage, coords, generator)
     if stage == stages[-1]:
-        _hand_over(ctx, prop, stage, vertices, faces, center, factor)
-        return
+        return _hand_over(ctx, prop, stage, vertices, faces, center, factor)
     store.put_device(prop.id, mesh_key(stage), {"vertices": vertices.cpu(), "faces": faces.cpu(),
                                                 "center": center.cpu(), "factor": factor.cpu()})
     store.put_small(prop.id, "d3d_rng", {"state": generator.get_state()})
+    return None
 
 
-def retreat(ctx: Any, prop: Any, mode: str) -> None:
+def retreat(ctx: Any, prop: Any, mode: str) -> Any:
     """The fallback stage alone on the given shape, for a prop whose 1536 stage alone gave way: its own tokens and
     seed, as when it is asked for alone."""
     config = ctx.engine.direct3d_stages[FALLBACK]
@@ -486,7 +485,7 @@ def retreat(ctx: Any, prop: Any, mode: str) -> None:
         raise _parts().PropFailed(too_large(FALLBACK, coords.shape[0], lacks), "oom")
     generator = torch.Generator(ctx.device).manual_seed(int(prop.req.seed))
     vertices, faces = _run(ctx, prop, mode, RETREAT_PART, FALLBACK, coords, generator)
-    _hand_over(ctx, prop, FALLBACK, vertices, faces, center, factor)
+    return _hand_over(ctx, prop, FALLBACK, vertices, faces, center, factor)
 
 
 TABLE = {"d3d_cond": cond, RETREAT_PART: retreat,
