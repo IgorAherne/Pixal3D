@@ -185,9 +185,10 @@ class PartContext:
     #                                 paired finish: both decoders, where plan.pair_keep found room for them)
     entering: str = ""              # the network `enter` is loading
     part: str = ""                  # the part that runs
-    # the steps a prop of the part before handed back (types.FinishSteps from a part): the RAM they may still take,
-    # and waiting for them to end (the runner sets both; a memory rule asks before it counts on that RAM)
-    steps_ram: Callable[[], int] = lambda: 0
+    # the CPU steps a prop of the part before handed back (types.FinishSteps from a part) that still run: the RAM
+    # they may still take (this process's, another's), and waiting for them to end (the runner sets both; a memory
+    # rule asks before it counts on that RAM)
+    steps_ram: Callable[[], tuple[int, int]] = lambda: (0, 0)
     finish_steps: Callable[[], None] = lambda: None
 
     def take(self, prop: PropState, key: str) -> dict:
@@ -227,8 +228,8 @@ class StagedRunner:
         self._extra: set[str] = set()   # networks on the card that the running prop-part does not use, kept there
         #                                 for a later prop because plan.pair_keep found room (_set_aside); dropped
         #                                 at any failure, so that a retry finds the card as it would without them
-        ctx.steps_ram = lambda: sum(int(tail.steps.ram_bytes) for tail in self._part_tails())
-        ctx.finish_steps = self._finish_part_steps
+        ctx.steps_ram = self._part_steps_ram
+        ctx.finish_steps = self._finish_part_cpu
 
     def _modes(self) -> tuple[str, ...]:
         """The ladder: the cap is lifted only where the options allow a spill into shared memory."""
@@ -849,6 +850,24 @@ class StagedRunner:
         """Wait until the steps a part handed back are over and their prop's results stored (on this thread)."""
         if self._part_tails():
             self._pump_tails(until=lambda: not self._part_tails())
+
+    def _running_part_tails(self) -> list[_Tail]:
+        """The part's tails whose CPU step still runs."""
+        return [tail for tail in self._part_tails() if tail.future is not None and not tail.future.done()]
+
+    def _part_steps_ram(self) -> tuple[int, int]:
+        """What the part's CPU steps that still run may take in RAM: (this process's, another process's)."""
+        running = self._running_part_tails()
+        return (sum(int(tail.steps.ram_bytes) for tail in running),
+                sum(int(tail.steps.ram_beside_bytes) for tail in running))
+
+    def _finish_part_cpu(self) -> None:
+        """Wait until the part's CPU steps are over - only that: their results are stored at the next prop boundary,
+        outside the prop-part that waits, which their card work must not touch (an out-of-memory it met in a guess
+        would count as that part's)."""
+        running = [tail.future for tail in self._running_part_tails()]
+        if running:
+            concurrent.futures.wait(running)
 
     def _in_flight(self) -> int:
         """The tails whose steps still hold their prop's mesh and textures in RAM: every tail but those in their

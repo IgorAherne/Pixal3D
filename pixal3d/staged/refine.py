@@ -88,19 +88,20 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
         _stored(ctx, prop, state["made"], holding_mib)
         return {}
 
-    return FinishSteps(steps=[("cpu", reduce)], state={}, result=put, ram_bytes=reduction_ram(len(faces)))
+    return FinishSteps(steps=[("cpu", reduce)], state={}, result=put, ram_bytes=reduction_ram(len(faces)),
+                       ram_beside_bytes=REDUCE_HELPER_MIB * 2**20)
 
 
-# What a reduction of a kept mesh may take in RAM while it runs (FinishSteps.ram_bytes): this process's pieces and
-# joins as the mesh's faces (1.43 GB for 7.4 M faces measured), and the helper process's tables of one piece (754 MB
-# measured with CHUNK_FACES).
+# What a reduction of a kept mesh may take in RAM while it runs (FinishSteps.ram_bytes / ram_beside_bytes): this
+# process's pieces and joins as the mesh's faces (1.43 GB for 7.4 M faces measured), and the helper process's tables
+# of one piece (754 MB measured with CHUNK_FACES).
 REDUCE_BYTES_PER_FACE = 200
 REDUCE_HELPER_MIB = 800
 
 
 def reduction_ram(faces: int) -> int:
-    """Bytes `reduced` may take for a mesh of `faces` faces, its helper process included."""
-    return REDUCE_BYTES_PER_FACE * int(faces) + REDUCE_HELPER_MIB * 2**20
+    """Bytes `reduced` may take in this process for a mesh of `faces` faces (its helper's apart)."""
+    return REDUCE_BYTES_PER_FACE * int(faces)
 
 
 def _made(vertices: np.ndarray, faces: np.ndarray, turned: bool, target: int, held: int,

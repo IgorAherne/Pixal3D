@@ -122,7 +122,9 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
         return Lack("card", needed, cap)
     needed = host_bytes(config, tokens)
     room, own = ram_room(ctx, loading)
-    if needed > room and ctx.steps_ram():
+    if needed > room and any(ctx.steps_ram()):
+        print(f"[D3D] a stage of {tokens:,} tokens waits for the reduction under way: its {needed / 2**30:.1f} GB of "
+              f"page-locked RAM do not fit beside it", flush=True)
         ctx.finish_steps()
         room, own = ram_room(ctx, loading)
     if needed > room and release_freed_ram():
@@ -134,9 +136,9 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
 
 def ram_room(ctx: Any, loading: bool) -> tuple[int, bool]:
     """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit) beside what a reduction under way
-    may still take (PartContext.steps_ram), less what loading its network will leave in the process where it is
-    still to load."""
-    room, own = ctx.store.pinned_limit(ctx.steps_ram())
+    may still take (PartContext.steps_ram: in this process and in its helper), less what loading its network will
+    leave in the process where it is still to load."""
+    room, own = ctx.store.pinned_limit(*ctx.steps_ram())
     return room - (STAGE_LOAD_RAM_MIB * MIB if loading else 0), own
 
 
