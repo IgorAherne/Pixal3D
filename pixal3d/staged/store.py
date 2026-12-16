@@ -171,8 +171,9 @@ def release_freed_ram() -> int:
 
     glibc keeps what Python, numpy and torch free in its arenas, where it still counts as this process's own (the
     share pinned_room allows) until a later allocation reuses it - after a 3D model's finish, gigabytes; malloc_trim
-    hands those pages back in a fraction of a second. Elsewhere nothing is done: on Windows what the C heap and
-    PyTorch's allocator keep of the memory freed to them stays in the process's count."""
+    hands those pages back in a fraction of a second. Elsewhere nothing is done: on Windows PyTorch's allocator, as
+    the launcher sets it up, gives a tensor's memory back when the tensor is freed - by the thread that made it, or
+    by any once that thread has ended."""
     if _TRIM is None:
         return 0
     process = psutil.Process()

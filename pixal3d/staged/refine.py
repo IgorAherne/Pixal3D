@@ -31,6 +31,7 @@ from __future__ import annotations
 import concurrent.futures
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -526,24 +527,35 @@ def _resolution_ahead(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarr
     return resolution
 
 
-_grids: concurrent.futures.ThreadPoolExecutor | None = None
+_grid_turn = threading.Lock()           # one grid is made at a time
 
 
 def _grid_ahead(store: Any, prop: Any, resolution: int) -> None:
-    """The texture's dual grid of the prop's mesh at the request's resolution, started on a worker thread (o_voxel's
-    CPU work, 8-35 s at 1536, which lets go of Python's lock) so that the next prop's decode has the card meanwhile;
-    `encode` takes it (`_grid`). Kept on the store, which lives as long as the batch."""
-    global _grids
+    """The texture's dual grid of the prop's mesh at the request's resolution, started on a thread of its own
+    (o_voxel's CPU work, 8-35 s at 1536, which lets go of Python's lock) so that the next prop's decode has the card
+    meanwhile; `encode` takes it (`_grid`). Kept on the store, which lives as long as the batch.
+
+    The thread ends with its grid, where a pool's would wait for the next one: on Windows PyTorch's allocator gives
+    the RAM of a tensor that another thread frees back to the system only once the thread that made it has ended,
+    and the grid is a few hundred megabytes that `encode` lets go of on the engine's thread."""
     pending = getattr(store, "mesh_grids", None)
     if pending is None:
         try:
             store.mesh_grids = pending = {}
         except AttributeError:          # a store that takes no attribute: encode makes the grid itself
             return
-    if _grids is None:
-        _grids = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mesh-grid")
     mesh = store.get_large(prop.id, MESH)
-    pending[prop.id] = (resolution, _grids.submit(dual_grid, mesh["vertices"], mesh["faces"], resolution))
+    grid: concurrent.futures.Future = concurrent.futures.Future()
+
+    def make() -> None:
+        try:
+            with _grid_turn:
+                grid.set_result(dual_grid(mesh["vertices"], mesh["faces"], resolution))
+        except BaseException as error:  # noqa: BLE001 - raised where the grid is taken (_grid), the prop's
+            grid.set_exception(error)
+
+    threading.Thread(target=make, name="mesh-grid", daemon=True).start()
+    pending[prop.id] = (resolution, grid)
 
 
 def _grid(store: Any, prop: Any, mesh: dict, resolution: int) -> tuple[torch.Tensor, ...]:
