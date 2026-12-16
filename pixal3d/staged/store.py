@@ -116,6 +116,42 @@ def ram_defaults() -> tuple[int, int]:
     return min(768, total // 20 // MIB), 256
 
 
+class _WindowsMemoryCounters(ctypes.Structure):
+    """Windows' PROCESS_MEMORY_COUNTERS_EX2."""
+    _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                *((name, ctypes.c_size_t) for name in (
+                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                    "PrivateUsage", "PrivateWorkingSetSize")),
+                ("SharedCommitUsage", ctypes.c_ulonglong)]
+
+
+def own_ram() -> int:
+    """Bytes of RAM that are this process's own: resident, and the system's to take back only through the page file.
+    Not the resident pages of the files it has mapped - its libraries' code, a model file being read - which the
+    system drops and reads again from their files, and which the resident set (psutil's rss) counts with the rest.
+
+    Linux: RssAnon + RssShmem of /proc/self/status (the heap and anonymous maps; shared memory, where page-locked
+    buffers are). Windows: the private working set and the commit of the process's page-file-backed sections (the
+    store's page-locked loans are such sections, resident whole). An older Linux or Windows that does not tell them
+    apart gives the resident set."""
+    if os.name == "nt":
+        counters = _WindowsMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        kernel = ctypes.windll.kernel32
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        if kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return int(counters.PrivateWorkingSetSize + counters.SharedCommitUsage)
+    else:
+        try:
+            status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+            return (int(status["RssAnon"].split()[0]) + int(status["RssShmem"].split()[0])) * 1024
+        except (OSError, KeyError, ValueError):
+            pass
+    return int(psutil.Process().memory_info().rss)
+
+
 def _malloc_trim() -> Callable[[int], int] | None:
     """glibc's malloc_trim, or None where the C runtime has none (Windows, musl)."""
     if os.name == "nt":
@@ -135,8 +171,8 @@ def release_freed_ram() -> int:
 
     glibc keeps what Python, numpy and torch free in its arenas, where it still counts as this process's own (the
     share pinned_room allows) until a later allocation reuses it - after a 3D model's finish, gigabytes; malloc_trim
-    hands those pages back in a fraction of a second. Elsewhere nothing is done: Windows' heap decommits freed pages
-    itself."""
+    hands those pages back in a fraction of a second. Elsewhere nothing is done: on Windows what the C heap and
+    PyTorch's allocator keep of the memory freed to them stays in the process's count."""
     if _TRIM is None:
         return 0
     process = psutil.Process()
@@ -619,7 +655,7 @@ class PropStore:
 
     def pinned_limit(self) -> tuple[int, bool]:
         """(pinned_room, whether this process's own share bound it rather than the RAM the PC has available)."""
-        process = psutil.Process().memory_info().rss
+        process = own_ram()
         pc, share = ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process
         return max(0, min(pc, share)), share < pc
 
