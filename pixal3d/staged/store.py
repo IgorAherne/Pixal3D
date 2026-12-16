@@ -617,10 +617,11 @@ class PropStore:
         browser and Windows). What is lent already is in the process's count."""
         return self.pinned_limit()[0]
 
-    def pinned_limit(self) -> tuple[int, bool]:
-        """(pinned_room, whether this process's own share bound it rather than the RAM the PC has available)."""
+    def pinned_limit(self, aside: int = 0) -> tuple[int, bool]:
+        """(pinned_room, whether this process's own share bound it rather than the RAM the PC has available), with
+        `aside` bytes of the available RAM left to work under way that will still take them (a reduction's)."""
         process = psutil.Process().memory_info().rss
-        pc, share = ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process
+        pc, share = ram_available() - RAM_FLOOR - aside, int(ram_total() * PROCESS_RAM_SHARE) - process
         return max(0, min(pc, share)), share < pc
 
     def lend_pinned(self, nbytes: int) -> torch.Tensor:

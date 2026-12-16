@@ -15,6 +15,8 @@ and it owns everything around them:
   turns, their CPU steps on WORKERS worker threads meanwhile; before each step the hook is told how much it may keep
   on the card for its later steps (plan.tail_room: what the props still to be decoded leave), and what it holds
   is let go when a decode runs out of memory;
+- the steps a part before "finish" hands back the same way (a refiner's reduction of its mesh): one prop's at a
+  time, run while the part's next props are, and over before the part ends;
 - the events the caller's progress is made of.
 
 One rule shapes the code: nothing is retried, closed or trimmed while an exception is being handled. A caught
@@ -162,6 +164,7 @@ class _Tail:
     open: bool = False              # a CPU step is under way: its hold counts from the offer on (steps.holds_mib)
     held: bool = False              # a step has held something (state["card_mib"] seen): later CPU steps that say
     #                                 nothing hold nothing
+    part: str = "finish"            # the part that handed the steps back: before "finish" the prop goes on after them
 
 
 @dataclass
@@ -182,6 +185,10 @@ class PartContext:
     #                                 paired finish: both decoders, where plan.pair_keep found room for them)
     entering: str = ""              # the network `enter` is loading
     part: str = ""                  # the part that runs
+    # the steps a prop of the part before handed back (types.FinishSteps from a part): the RAM they may still take,
+    # and waiting for them to end (the runner sets both; a memory rule asks before it counts on that RAM)
+    steps_ram: Callable[[], int] = lambda: 0
+    finish_steps: Callable[[], None] = lambda: None
 
     def take(self, prop: PropState, key: str) -> dict:
         """store.take, remembered until the prop-part ends: a second attempt gets the same device tensors."""
@@ -220,6 +227,8 @@ class StagedRunner:
         self._extra: set[str] = set()   # networks on the card that the running prop-part does not use, kept there
         #                                 for a later prop because plan.pair_keep found room (_set_aside); dropped
         #                                 at any failure, so that a retry finds the card as it would without them
+        ctx.steps_ram = lambda: sum(int(tail.steps.ram_bytes) for tail in self._part_tails())
+        ctx.finish_steps = self._finish_part_steps
 
     def _modes(self) -> tuple[str, ...]:
         """The ladder: the cap is lifted only where the options allow a spill into shared memory."""
@@ -275,7 +284,7 @@ class StagedRunner:
                 self._worker.shutdown(wait=True, cancel_futures=True)
                 self._worker = None
             for tail in self._tails:                # only after a failure of the steps' machinery itself
-                self._fail(tail.prop, "finish", ("error", "the finish steps were not completed", ""))
+                self._fail(tail.prop, tail.part, ("error", f"the {tail.part} steps were not completed", ""))
             self._tails = []
             ctx.inputs.clear()
             ctx.part = ""
@@ -748,6 +757,11 @@ class StagedRunner:
         if part != "finish":
             prop.state = "resting"
             ctx.emit(Event("prop_rest", part, prop.id))
+            if isinstance(self._returned, FinishSteps):
+                self._finish_part_steps()           # one prop of a part in its steps at a time
+                self._tails.append(_Tail(prop, self._returned, part=part))
+                self._returned = None
+                self._pump_tails(until=lambda: True)    # its CPU step under way while the part's next prop runs
             return
         if isinstance(self._returned, FinishSteps):
             self._tails.append(_Tail(prop, self._returned))
@@ -826,6 +840,15 @@ class StagedRunner:
                 return
             longest = max(ready, key=lambda tail: len(tail.steps.steps) - tail.index)     # the first of equals
             self._advance(longest, gpu=True)
+
+    def _part_tails(self) -> list[_Tail]:
+        """The tails a part before "finish" handed back (one at most)."""
+        return [tail for tail in self._tails if tail.part != "finish"]
+
+    def _finish_part_steps(self) -> None:
+        """Wait until the steps a part handed back are over and their prop's results stored (on this thread)."""
+        if self._part_tails():
+            self._pump_tails(until=lambda: not self._part_tails())
 
     def _in_flight(self) -> int:
         """The tails whose steps still hold their prop's mesh and textures in RAM: every tail but those in their
@@ -933,7 +956,7 @@ class StagedRunner:
         """The prop's result from its finished steps."""
         found: list[dict] = []
         failure = self._call(lambda state: found.append(dict(tail.steps.result(state) or {})), tail.steps.state)
-        if failure is None:
+        if failure is None and tail.part == "finish":
             tail.prop.result = found[0]
         return failure
 
@@ -954,6 +977,8 @@ class StagedRunner:
         held = tail.steps.state.get("card_mib")
         if held:
             tail.held = True
+        if tail.part != "finish":
+            return                                  # (a part's steps are no steps of the finish's bar)
         total = 3 + len(tail.steps.steps)
         self.ctx.emit(Event("step", "finish", tail.prop.id, 3 + tail.index, total,
                             detail={"room_mib": tail.offered, "card_mib": int(held or 0)}))
@@ -962,8 +987,8 @@ class StagedRunner:
         self._tails.remove(tail)
         tail.steps.state.clear()                # the mesh and the textures: RAM back at once
         if failure is not None:
-            self._fail(tail.prop, "finish", failure)
-        else:
+            self._fail(tail.prop, tail.part, failure)
+        elif tail.part == "finish":
             self._done(tail.prop)
 
     def _discard(self, prop: PropState, keys: tuple[str, ...]) -> None:

@@ -184,7 +184,13 @@ class FinishSteps:
     the engine (no events, no store), and the card only for such a hold within the room it was given. `result(state)`
     runs on the GPU thread once every step is done and returns what the prop's result carries. Exceptions fail the
     prop as the hook's own would; a cancel does not stop the steps of a prop that has reached this point. At most
-    runner.IN_FLIGHT props are in their steps at once."""
+    runner.IN_FLIGHT props are in their steps at once.
+
+    A part before "finish" may return steps too (a refiner's reduction of its mesh, refine.hand_over): they run while
+    the part's next props do, and are over before the part ends - the prop's next part sees what it would have seen
+    had they run inside the part; `result` then only stores what they made, and at most one prop of a part is in its
+    steps at once. `ram_bytes` is the most they may still take in RAM, this process's and a helper process's, which
+    the memory rules leave aside while they run (direct3d_memory.ram_room)."""
     steps: list                     # [("gpu" | "cpu", Callable[[dict], None])]
     state: dict
     result: Callable[[dict], dict]
@@ -192,6 +198,7 @@ class FinishSteps:
     safety_mib: int | None = None   # None: the engine's figure for the last part (parts.FINISH_SAFETY_MIB)
     release: Callable[[dict], None] | None = None     # lets go of what the steps hold on the card (state["card_mib"])
     holds_mib: int = 0              # the most one step keeps on the card, given the room (the hook's estimate)
+    ram_bytes: int = 0              # the most the steps may still take in RAM (a part's steps)
 
 
 @dataclass

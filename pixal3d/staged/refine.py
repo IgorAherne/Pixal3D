@@ -29,6 +29,7 @@ working mesh's own: a kept side of the working mesh is the working mesh it was.
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import subprocess
 import sys
 import time
@@ -39,6 +40,7 @@ import numpy as np
 import torch
 
 from . import quadric_worker, unseen
+from .types import FinishSteps
 
 GEOMETRIES = ("hi3d", "direct3d")           # the geometries whose shape is a refiner's mesh (types.GEOMETRIES)
 CLOSED = frozenset(GEOMETRIES)              # ... and whose mesh is one closed surface (DecodedMesh.closed)
@@ -46,6 +48,7 @@ GIVEN, MESH, SUBS = "given_mesh", "refined_mesh", "mesh_subs"       # the store'
 CUBE_FIT = 0.499                            # the mesh's furthest vertex from the centre once fitted into the cube
 LATENT_LEVELS = 4                           # the shape latent's grid is the texture resolution / 16
 DETAIL_FACES = 4_000_000                    # the detail surface's faces at 1536 (detail_faces)
+OFF = ("0", "off", "false", "no")           # a switch's words for off (PIXAL3D_REFINE_OVERLAP)
 
 
 def makes_mesh(req: Any) -> bool:
@@ -60,17 +63,51 @@ def detail_faces(resolution: int) -> int:
 
 
 def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turned: bool,
-              holding_mib: float, network: str | None = None) -> None:
+              holding_mib: float, network: str | None = None) -> FinishSteps | None:
     """The refiner's last mesh, in the given shape's frame (turned half round where `turned`: the picture showed its
     back), as the prop's `refined_mesh`, the model's detail surface: with the given shape's surface where the picture
     does not show it where the request keeps that (`kept_unseen`), turned back, reduced to `detail_faces` - around the
     given's own triangles there where it kept them (`reduced`), else on the card (`coarsened`) -, fitted into the
     cube; and for a textured prop its dual grid started ahead at the resolution `mesh_encode` is foreseen to settle on
-    (`holding_mib`: the refiner's network on the card now, `network`, where the shape encoder will stand)."""
+    (`holding_mib`: the refiner's network on the card now, `network`, where the shape encoder will stand).
+    The reduction around the kept triangles is CPU work: it is handed back as steps (types.FinishSteps), which the
+    runner runs while the part's next prop takes the card, and which store the mesh when they end (here, as before,
+    with PIXAL3D_REFINE_OVERLAP=off)."""
     target = detail_faces(prop.req.resolution)
     held = 0
     if unseen.keeps_unseen(prop.req):
         vertices, faces, held = kept_unseen(ctx, prop, vertices, faces, target, turned, network)
+    if not held or os.environ.get("PIXAL3D_REFINE_OVERLAP", "").strip().lower() in OFF:
+        _stored(ctx, prop, _made(vertices, faces, turned, target, held, ctx.device), holding_mib)
+        return None
+
+    def reduce(state: dict) -> None:
+        state["made"] = _made(vertices, faces, turned, target, held, None)
+
+    def put(state: dict) -> dict:
+        _stored(ctx, prop, state["made"], holding_mib)
+        return {}
+
+    return FinishSteps(steps=[("cpu", reduce)], state={}, result=put, ram_bytes=reduction_ram(len(faces)))
+
+
+# What a reduction of a kept mesh may take in RAM while it runs (FinishSteps.ram_bytes): this process's pieces and
+# joins as the mesh's faces (1.43 GB for 7.4 M faces measured), and the helper process's tables of one piece (754 MB
+# measured with CHUNK_FACES).
+REDUCE_BYTES_PER_FACE = 200
+REDUCE_HELPER_MIB = 800
+
+
+def reduction_ram(faces: int) -> int:
+    """Bytes `reduced` may take for a mesh of `faces` faces, its helper process included."""
+    return REDUCE_BYTES_PER_FACE * int(faces) + REDUCE_HELPER_MIB * 2**20
+
+
+def _made(vertices: np.ndarray, faces: np.ndarray, turned: bool, target: int, held: int,
+          device: str | None) -> tuple[np.ndarray, np.ndarray, float, bool]:
+    """The hand-over's mesh: turned back, reduced, facing out, fitted into the cube - (vertices, faces, the cube's
+    scale, whether held faces were given up because the seam did not hold). With `held` it is CPU work alone (it
+    touches neither the card nor the engine); without, the reduction runs on `device`."""
     began = time.perf_counter()
     if turned:
         vertices = half_turn(vertices)
@@ -78,16 +115,22 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
     if held:
         vertices, faces, kept = reduced(vertices, faces, target, held)
     else:
-        (vertices, faces), kept = coarsened(vertices, faces, target, ctx.device), 0
+        (vertices, faces), kept = coarsened(vertices, faces, target, device), 0
     faces = facing_out(vertices, faces)
-    if held and not kept:               # the seam did not hold: the kept side reduced with the rest, as before
-        notes = ctx.store.get_small(prop.id, "notes")
-        ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {**notes["keep_unseen"], "own": False}})
     vertices, scale = into_cube(vertices)
     print(f"[REFINE] the mesh: {len(faces):,} faces of {count:,} points"
           + (f", {kept:,} of them the given shape's own" if kept else "")
           + (f", scaled by {scale:.3f} into the cube" if scale < 1.0 else "")
           + f" ({time.perf_counter() - began:.1f} s)", flush=True)
+    return vertices, faces, scale, bool(held and not kept)
+
+
+def _stored(ctx: Any, prop: Any, made: tuple[np.ndarray, np.ndarray, float, bool], holding_mib: float) -> None:
+    """The hand-over's mesh as the prop's `refined_mesh`, and its dual grid started ahead for a textured prop."""
+    vertices, faces, scale, lost = made
+    if lost:                            # the seam did not hold: the kept side reduced with the rest, as before
+        notes = ctx.store.get_small(prop.id, "notes")
+        ctx.store.put_small(prop.id, "notes", {**notes, "keep_unseen": {**notes["keep_unseen"], "own": False}})
     # a large item: the mesh (tens of MB) may go to the work folder while the prop waits for its texture
     ctx.store.put_device(prop.id, MESH, {"vertices": torch.from_numpy(vertices.astype(np.float32)),
                                          "faces": torch.from_numpy(faces.astype(np.int32)),

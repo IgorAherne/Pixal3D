@@ -657,7 +657,7 @@ def decode_budget(ctx: Any, mode: str) -> float:
     return budget * TIGHT_SHARE if mode == "tight" else budget
 
 
-def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
+def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> Any:
     store, device, part = ctx.store, ctx.device, DECODE_PARTS[index]
     stored = store.get_small(prop.id, "hi3d_lat")
     vertices, faces, matrix = decode(_parts()._network(ctx, "hi3d_vae"), stored["coords"], stored["feats"],
@@ -666,6 +666,7 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
     ctx.check()
     frames = {key: value.clone() for key, value in store.get_small(prop.id, "hi3d_frames").items()}
     frames["matrix"][index - first_pass(prop.req)] = matrix       # (the chain holds the passes that ran)
+    steps = None                        # (the last pass's reduction, handed back to run beside the next prop)
     if index + 1 < passes(prop.req):
         following = rung(prop.req, index + 1)
         coords, fit = voxelize(vertices, faces, STRUCTURES[following], BUDGETS[following], device)
@@ -675,10 +676,11 @@ def _decoded(ctx: Any, prop: Any, mode: str, index: int) -> None:
         size = getattr(ctx.loader, "size_mib", None)
         decoder = (size("hi3d_vae") if size is not None else None) or DECODER_MIB
         # (refined as its back's picture shows it: hand_over turns it into the given shape's frame again)
-        refine.hand_over(ctx, prop, back_to_coarse(vertices, frames), faces, from_back(prop.req), decoder,
-                         "hi3d_vae")
+        steps = refine.hand_over(ctx, prop, back_to_coarse(vertices, frames), faces, from_back(prop.req), decoder,
+                                 "hi3d_vae")
         store.put_small(prop.id, "hi3d_frames", frames)
     ctx.emit(_parts().Event("step", part, prop.id, 2, 2))
+    return steps
 
 
 TABLE = {"hi3d_cond": cond,

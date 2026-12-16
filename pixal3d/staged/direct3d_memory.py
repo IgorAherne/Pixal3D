@@ -112,25 +112,31 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
     """What a stage of the tokens `coords` is foreseen to lack, or None where it fits: room on the card (card_mib); in
     RAM, its forward's page-locked bytes within what the store can lend - less what loading the stage's network will
     leave in the process where it is still to load (`loading`), so that a plan made before the load and the stage's
-    own judgement after it see the same room. RAM that looks short is looked at again once the heap this process has
-    freed is given back (store.release_freed_ram): only then, so a stage that fits pays nothing for it."""
+    own judgement after it see the same room. RAM that looks short is looked at again - only then, so a stage that
+    fits pays nothing for it - first once another prop's reduction under way (PartContext.steps_ram) has ended, as
+    it would have without running beside this stage, then once the heap this process has freed is given back
+    (store.release_freed_ram): a stage gives way for RAM only where it would have without them."""
     tokens = coords.shape[0]
     cap, needed = card_mib(ctx), sample_mib(tokens, kernels(ctx.device), largest_window(coords, config))
     if cap is not None and needed > cap:
         return Lack("card", needed, cap)
     needed = host_bytes(config, tokens)
     room, own = ram_room(ctx, loading)
+    if needed > room and ctx.steps_ram():
+        ctx.finish_steps()
+        room, own = ram_room(ctx, loading)
     if needed > room and release_freed_ram():
-        room, own = ram_room(ctx, loading)      # the heap freed since the batch began, given back, looked at again
+        room, own = ram_room(ctx, loading)
     if needed > room:
         return Lack("ram", needed / MIB, max(room, 0) / MIB, own)
     return None
 
 
 def ram_room(ctx: Any, loading: bool) -> tuple[int, bool]:
-    """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit), less what loading its network
-    will leave in the process where it is still to load."""
-    room, own = ctx.store.pinned_limit()
+    """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit) beside what a reduction under way
+    may still take (PartContext.steps_ram), less what loading its network will leave in the process where it is
+    still to load."""
+    room, own = ctx.store.pinned_limit(ctx.steps_ram())
     return room - (STAGE_LOAD_RAM_MIB * MIB if loading else 0), own
 
 
