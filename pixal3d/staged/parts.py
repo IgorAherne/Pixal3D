@@ -42,7 +42,7 @@ import torch
 
 from ..modules import exact, precision
 from ..modules.sparse import SparseTensor
-from . import direct3d, hi3d, refine
+from . import direct3d, hi3d, refine, settle
 from .runner import PartContext, PropState
 from .types import GEOMETRIES, PARTS, DecodedMesh, Event, FinishSteps, PropFailed
 
@@ -934,7 +934,8 @@ def resolution_fits(ctx: PartContext, occupied: int, tokens: int, resolution: in
     through PyTorch (steps_torch_mib, for the faces the
     voxels foresee) under the cap they get beside their native reserve (glb_reserve: on a card that leaves Pixal3D
     5.2 GB the ork of the test set at 1536, 21 M faces, got 1,089 MiB there and its geometry step ran out at about
-    1,100); the RAM: what the finish hook needs beside the process. The voxels are foreseen from the `occupied`
+    1,100); the RAM: what the finish hook needs beside the process, weighed again where it looks short once the
+    process has made what room it can (settle.settled). The voxels are foreseen from the `occupied`
     cells of the 512 grid, or given (a Hi3D prop's mesh has them exactly); `req`: the prop's request, for the
     hook's own texture-size figure. Where the decoders have no boxes, a card under WHOLE_LEVEL_1536_MIB keeps its
     props at 1024 whatever the figures say (the safety net of round L)."""
@@ -951,13 +952,16 @@ def resolution_fits(ctx: PartContext, occupied: int, tokens: int, resolution: in
             return "card"
         if resolution > 1024 and not _decodes_in_boxes(voxels) and _card_total_mib(ctx) < WHOLE_LEVEL_1536_MIB:
             return "card"
-    available = ram_available_mib()
     # the hook's RAM, and what the decode in boxes holds in RAM itself (decode_ram_mib: the level-4 form's level-3
     # table and parked mesh; another prop's hook may still be at work on the worker thread then)
     held = decode_ram_mib(voxels, chunk_for(voxels, limits[0])) if limits is not None else 0.0
-    if available is not None and hook_ram_mib(voxels) + held > available - RAM_FLOOR_MIB:
-        return "ram"
-    return None
+
+    def short(available: int | None) -> bool:
+        return available is not None and hook_ram_mib(voxels) + held > available - RAM_FLOOR_MIB
+
+    # the finish comes parts later: what this process holds meanwhile and can let go of (settle.settled) is not the
+    # prop's to pay for with its quality
+    return "ram" if short(settle.settled(ctx, lambda _: ram_available_mib(), short)) else None
 
 
 def tail_room(ctx: PartContext, pending: list, held_mib: int) -> int:

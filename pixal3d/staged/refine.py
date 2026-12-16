@@ -41,7 +41,7 @@ import numpy as np
 import torch
 
 from . import quadric_worker, unseen
-from .types import Cancelled, FinishSteps
+from .types import Cancelled, FinishSteps, PropFailed
 
 GEOMETRIES = ("hi3d", "direct3d")           # the geometries whose shape is a refiner's mesh (types.GEOMETRIES)
 CLOSED = frozenset(GEOMETRIES)              # ... and whose mesh is one closed surface (DecodedMesh.closed)
@@ -619,6 +619,10 @@ def _resolution_ahead(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarr
 
 
 _grid_turn = threading.Lock()           # one grid is made at a time
+GRID = "mesh_grid"                      # the store's item of a grid made ahead that went to rest (rest_grids)
+GRID_TENSORS = ("fine", "dual", "intersected")      # ... its tensors, as dual_grid returns them
+GRID_WAIT = 0.05                        # seconds between two cancel checks of a wait for a grid being made
+GRID_THREAD = "mesh-grid"               # the name of a thread that makes a grid ahead
 
 
 def _grid_ahead(store: Any, prop: Any, resolution: int) -> None:
@@ -645,17 +649,76 @@ def _grid_ahead(store: Any, prop: Any, resolution: int) -> None:
         except BaseException as error:  # noqa: BLE001 - raised where the grid is taken (_grid), the prop's
             grid.set_exception(error)
 
-    threading.Thread(target=make, name="mesh-grid", daemon=True).start()
+    threading.Thread(target=make, name=GRID_THREAD, daemon=True).start()
     pending[prop.id] = (resolution, grid)
+
+
+class _Rested:
+    """A grid made ahead that rests in the store (rest_grids), in the place of its Future: `result()` takes it back,
+    `counts` are its fine voxels and tokens."""
+
+    def __init__(self, store: Any, prop_id: str, counts: tuple[int, int]) -> None:
+        self._store, self._prop_id, self.counts = store, prop_id, counts
+
+    def result(self) -> tuple[torch.Tensor, ...]:
+        grid = self._store.get_large(self._prop_id, GRID)
+        self.forget()
+        return tuple(grid[name] for name in GRID_TENSORS)
+
+    def forget(self) -> None:
+        self._store.discard(self._prop_id, GRID)
+
+
+def rest_grids(ctx: Any) -> bool:
+    """The dual grids made ahead (_grid_ahead) go to rest in the store, which keeps what its RAM budget holds and
+    writes the others to the work folder, where they wait for their props' `encode` (_grid reads them back): resting
+    in RAM, a few hundred megabytes a prop at 1536, they count against whatever a memory rule weighs meanwhile, and
+    a batch of several props has several. One still being made is waited for (a cancel point): its work would take
+    RAM under the rule's eyes - also one a cancelled batch left being made, which nobody will take and whose RAM
+    goes with its thread. The store's writes are over when this returns. True where RAM was made free. Asked by a
+    rule that looks short (settle.settled): a batch with RAM to spare keeps its grids at hand."""
+    store = ctx.store
+    pending = getattr(store, "mesh_grids", None) or {}
+    began, rested, left_behind = time.perf_counter(), 0, False
+    for prop_id, (resolution, grid) in list(pending.items()):
+        if isinstance(grid, _Rested):
+            continue
+        while not grid.done():
+            ctx.check()
+            concurrent.futures.wait([grid], timeout=GRID_WAIT)
+        if grid.exception() is not None:
+            continue                    # raised where the grid is taken (_grid), the prop's
+        made = grid.result()
+        try:
+            store.put_device(prop_id, GRID, dict(zip(GRID_TENSORS, made)))
+        except (KeyError, PropFailed):  # its prop has left the batch: nobody will take the grid
+            del pending[prop_id]
+            continue
+        counts = made[0].shape[0], _tokens(made[0].int(), resolution)
+        pending[prop_id] = (resolution, _Rested(store, prop_id, counts))
+        rested += sum(tensor.numel() * tensor.element_size() for tensor in made)
+        del grid, made
+    for thread in threading.enumerate():
+        while thread.name == GRID_THREAD and thread.is_alive():
+            ctx.check()
+            thread.join(GRID_WAIT)
+            left_behind = True
+    if rested:
+        store.flush()
+        print(f"[REFINE] the dual grids made ahead ({rested / 2**30:.1f} GB) went to rest in the store: a memory rule "
+              f"looked short ({time.perf_counter() - began:.1f} s)", flush=True)
+    return bool(rested) or left_behind
 
 
 def _grid(store: Any, prop: Any, mesh: dict, resolution: int) -> tuple[torch.Tensor, ...]:
     """The mesh's dual grid at `resolution`: the one made ahead when it is that resolution's (an error it met is
-    raised here, the prop's), else made now."""
+    raised here, the prop's; one that went to rest is read back), else made now."""
     pending = getattr(store, "mesh_grids", None) or {}
     ahead = pending.pop(prop.id, None)
     if ahead is not None and ahead[0] == resolution:
         return ahead[1].result()
+    if ahead is not None and isinstance(ahead[1], _Rested):
+        ahead[1].forget()
     return dual_grid(mesh["vertices"], mesh["faces"], resolution)
 
 
@@ -729,6 +792,8 @@ def _counted(store: Any, prop: Any, mesh: dict, resolution: int, device: str) ->
     pending = getattr(store, "mesh_grids", None)
     ahead = (pending or {}).get(prop.id)
     if ahead is not None and ahead[0] == resolution:
+        if isinstance(ahead[1], _Rested):
+            return ahead[1].counts
         fine = ahead[1].result()[0].int()           # looked at, not taken: _grid takes it when encode settles here
         return fine.shape[0], _tokens(fine, resolution)
     try:

@@ -18,7 +18,7 @@ from typing import Any
 import torch
 
 from .direct3d_cards import Kernels, kernels
-from .store import release_freed_ram
+from .settle import settled
 
 MIB = 1 << 20
 
@@ -130,13 +130,12 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
 
 
 def settled_room(ctx: Any, needed: int, loading: bool = False) -> tuple[int, bool]:
-    """The room in RAM for a stage's `needed` page-locked bytes (ram_room), looked at again once the heap this
-    process has freed is given back to the system (store.release_freed_ram) where it looked short: only then, so a
-    stage that fits pays nothing for it. The one look of a stage's plan, of its own check and of its loan."""
-    room, own = ram_room(ctx, needed, loading)
-    if needed > room and release_freed_ram():
-        room, own = ram_room(ctx, needed, loading, heap_given_back=True)
-    return room, own
+    """The room in RAM for a stage's `needed` page-locked bytes (ram_room), looked at again where it looked short
+    once this process has made what room it can (settle.settled: the heap it has freed given back to the system,
+    then the dual grids made ahead gone to rest): only then, so a stage that fits pays nothing for it. The one look
+    of a stage's plan, of its own check and of its loan."""
+    return settled(ctx, lambda heap_given_back: ram_room(ctx, needed, loading, heap_given_back),
+                   lambda seen: needed > seen[0])
 
 
 def ram_room(ctx: Any, needed: int, loading: bool = False, heap_given_back: bool = False) -> tuple[int, bool]:
