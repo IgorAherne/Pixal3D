@@ -30,10 +30,13 @@ INT8_WEIGHTS_SAVED_MIB = 700                # ... less with its linears as int8 
 # The surface (marching cubes, the hole filling): the sdf and the tables that go by the faces, 115-175 a token.
 MESH_BASE_MIB = 400
 MESH_KIB_PER_TOKEN = 38.0
-# RAM: what loading a stage's network leaves in the process's heap beside the page-locked buffers it makes (load_ram),
-# which the store then no longer lends: 110 MiB of anonymous memory under Linux; under Windows 121 the first time in a
-# process and nothing after.
+# RAM: what loading a stage's network adds to the process's own memory between the stage's plan and its run, beside
+# the store's slots (load_ram), which the store then no longer lends. A load in a process whose heap holds freed
+# memory takes it from there, where it is counted already: at most 74 MiB more under Linux, nothing under Windows.
 STAGE_LOAD_RAM_MIB = 128
+# ... and where the heap holds none - a process's first load, or one after the freed heap went back to the system -
+# the load takes its own: 114-215 MiB under Linux, 249 under Windows (a first load).
+BARE_HEAP_LOAD_RAM_MIB = 256
 
 
 @dataclass(frozen=True)
@@ -124,19 +127,20 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
     needed = host_bytes(config, tokens)
     room, own = ram_room(ctx, needed, loading)
     if needed > room and release_freed_ram():
-        room, own = ram_room(ctx, needed, loading)
+        room, own = ram_room(ctx, needed, loading, heap_given_back=True)
     if needed > room:
         return Lack("ram", needed / MIB, max(room, 0) / MIB, own)
     return None
 
 
-def ram_room(ctx: Any, needed: int, loading: bool = False) -> tuple[int, bool]:
-    """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit), less what loading its network
-    will leave in the process where it is still to load. While another prop's reduction runs beside the stage, what
-    it may take (PartContext.steps_ram: in this process and in its helper) counts as taken; where the stage's
-    `needed` bytes do not fit beside that, the reduction ends first - its mesh stored - and the stage sees the room it
-    would have seen had the reduction run inside its own part: the overlap never costs a stage its RAM."""
-    load, beside = load_ram(ctx) if loading else 0, ctx.steps_ram()
+def ram_room(ctx: Any, needed: int, loading: bool = False, heap_given_back: bool = False) -> tuple[int, bool]:
+    """The page-locked RAM the store can lend a stage now: what the PC has available and the process's share of its
+    RAM allow beside the process's own memory (PropStore.pinned_limit), less what loading the stage's network will
+    take where it is still to load (load_ram). While another prop's reduction runs beside the stage, what it may take
+    (PartContext.steps_ram: in this process and in its helper) counts as taken; where the stage's `needed` bytes do
+    not fit beside that, the reduction ends first - its mesh stored - and the stage sees the room it would have seen
+    had the reduction run inside its own part: the overlap never costs a stage its RAM."""
+    load, beside = load_ram(ctx, heap_given_back) if loading else 0, ctx.steps_ram()
     if any(beside):
         room, own = ctx.store.pinned_limit(*beside)
         if needed <= room - load:
@@ -148,11 +152,14 @@ def ram_room(ctx: Any, needed: int, loading: bool = False) -> tuple[int, bool]:
     return room - load, own
 
 
-def load_ram(ctx: Any) -> int:
-    """Bytes of the process's own RAM that loading a stage's network will take and keep: the page-locked buffers the
-    loader and the store have still to make - each says what is due, for they are made once in a process and kept -
-    and what the load leaves in the heap beside them."""
-    return ctx.loader.staging_due() + ctx.store.slots_due() + STAGE_LOAD_RAM_MIB * MIB
+def load_ram(ctx: Any, heap_given_back: bool) -> int:
+    """Bytes of the process's own RAM that loading a stage's network will take and keep until the stage runs: the
+    store's slots where they are still to make (its first want() makes them, once in a process), and what the load
+    takes from the heap - anew where the heap holds nothing freed to take it from: in a process that has not loaded
+    yet (its slots are still due), and where the freed heap has just gone back to the system (`heap_given_back`).
+    The network is read by its own reader: the loader's read buffer and pool are not made by this load."""
+    slots = ctx.store.slots_due()
+    return slots + (BARE_HEAP_LOAD_RAM_MIB if slots or heap_given_back else STAGE_LOAD_RAM_MIB) * MIB
 
 
 def lend(ctx: Any, nbytes: int) -> torch.Tensor:

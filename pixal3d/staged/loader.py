@@ -336,13 +336,6 @@ class NetworkLoader:
             requests.append((each, file))
         self._prefetcher.read(requests)
 
-    def staging_due(self) -> int:
-        """Bytes of RAM this loader's next load will take and keep: the process's read buffer and, onto the card,
-        this loader's pool of readers' slots - each made at a first load, so nothing once they are there."""
-        card = self.device.type == "cuda"
-        buffer = _staging.get(True) is None and (card or _staging.get(False) is None)
-        return (BUFFER_BYTES if buffer else 0) + (POOL_BYTES if card and self._pool is None else 0)
-
     def close(self) -> None:
         """Stop the prefetch thread and give the readers' page-locked RAM back to the system. Loaded networks
         stay."""
