@@ -249,6 +249,7 @@ class StagedRunner:
                 self._wave(index)
         except Cancelled:
             stopped = True
+            self._drop_part_steps()
         except (BatchBroken, KeyboardInterrupt, SystemExit, GeneratorExit):
             raise
         except BaseException as exc:
@@ -418,6 +419,7 @@ class StagedRunner:
                     done += len(group)
             if part == PARTS[-1]:
                 self._read_next_batch(index)
+            self._finish_part_steps()               # the part's own steps: over before it ends, unless cancelled
             if self._tails:
                 self._pump_tails(until=lambda: not self._tails)
             ctx.store.flush()
@@ -759,9 +761,9 @@ class StagedRunner:
             prop.state = "resting"
             ctx.emit(Event("prop_rest", part, prop.id))
             if isinstance(self._returned, FinishSteps):
+                steps, self._returned = self._returned, None
                 self._finish_part_steps()           # one prop of a part in its steps at a time
-                self._tails.append(_Tail(prop, self._returned, part=part))
-                self._returned = None
+                self._tails.append(_Tail(prop, steps, part=part))
                 self._pump_tails(until=lambda: True)    # its CPU step under way while the part's next prop runs
             return
         if isinstance(self._returned, FinishSteps):
@@ -848,11 +850,30 @@ class StagedRunner:
 
     def _finish_part_steps(self, stored: bool = True) -> None:
         """Wait until the CPU steps a part handed back are over; with `stored` also until their prop's results are
-        stored (on this thread), from when on everything is as it would have been had they run inside their part."""
-        if stored and self._part_tails():
-            self._pump_tails(until=lambda: not self._part_tails())
-        elif running := self._running_part_tails():
-            concurrent.futures.wait([tail.future for tail in running])
+        stored (on this thread), from when on everything is as it would have been had they run inside their part.
+        A cancel point while it waits: a cancel asked then is raised here, and `run` ends the steps where they stand."""
+        def over() -> bool:
+            waited_for = self._part_tails() if stored else self._running_part_tails()
+            if waited_for:
+                self.ctx.check()
+            return not waited_for
+
+        if stored:
+            self._pump_tails(until=over)
+            return
+        while not over():
+            concurrent.futures.wait([tail.future for tail in self._running_part_tails()], timeout=STEP_WAIT)
+
+    def _drop_part_steps(self) -> None:
+        """A cancel: the steps a part handed back end where they stand (FinishSteps.cancel; a step without one runs to
+        its end) and nothing of them is stored - their prop is cancelled with the others that had not finished."""
+        for tail in self._part_tails():
+            if tail.steps.cancel is not None:
+                tail.steps.cancel()
+            if tail.future is not None:
+                concurrent.futures.wait([tail.future])
+            self._tails.remove(tail)
+            tail.steps.state.clear()
 
     def _running_part_tails(self) -> list[_Tail]:
         """The tails a part handed back whose CPU step runs."""

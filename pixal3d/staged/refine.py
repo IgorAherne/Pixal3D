@@ -41,7 +41,7 @@ import numpy as np
 import torch
 
 from . import quadric_worker, unseen
-from .types import FinishSteps
+from .types import Cancelled, FinishSteps
 
 GEOMETRIES = ("hi3d", "direct3d")           # the geometries whose shape is a refiner's mesh (types.GEOMETRIES)
 CLOSED = frozenset(GEOMETRIES)              # ... and whose mesh is one closed surface (DecodedMesh.closed)
@@ -72,9 +72,10 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
     cube; and for a textured prop its dual grid started ahead at the resolution `mesh_encode` is foreseen to settle on
     (`holding_mib`: the refiner's network on the card now, `network`, where the shape encoder will stand).
     The reduction around the kept triangles is CPU work: it is handed back as steps (types.FinishSteps), which the
-    runner runs while the part's next prop takes the card, and which store the mesh when they end; with
-    PIXAL3D_REFINE_OVERLAP=off it runs here, inside the part. Another prop's reduction under way ends first
-    (PartContext.finish_steps): the keep step's RAM never adds to it, nor do two run at once."""
+    runner runs while the part's next prop takes the card, and which store the mesh when they end - or, on a cancel,
+    stops where they stand (_Stop) and store nothing; with PIXAL3D_REFINE_OVERLAP=off it runs here, inside the part.
+    Another prop's reduction under way ends first (PartContext.finish_steps): the keep step's RAM never adds to it,
+    nor do two run at once."""
     ctx.finish_steps(stored=False)
     target = detail_faces(prop.req.resolution)
     held = 0
@@ -84,8 +85,11 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
         _stored(ctx, prop, _made(vertices, faces, turned, target, held, ctx.device), holding_mib)
         return None
 
+    stop = _Stop()
+
     def reduce(state: dict) -> None:
-        state["made"] = _made(*state.pop("mesh"), turned, target, held, None)   # (the kept mesh goes with the step)
+        # (the kept mesh goes with the step)
+        state["made"] = _made(*state.pop("mesh"), turned, target, held, None, stop)
 
     def put(state: dict) -> dict:
         _stored(ctx, prop, state["made"], holding_mib)
@@ -93,7 +97,7 @@ def hand_over(ctx: Any, prop: Any, vertices: np.ndarray, faces: np.ndarray, turn
 
     process, helper = reduction_ram(len(faces))
     return FinishSteps(steps=[("cpu", reduce)], state={"mesh": (vertices, faces)}, result=put, ram_bytes=process,
-                       helper_ram_bytes=helper)
+                       helper_ram_bytes=helper, cancel=stop)
 
 
 # What a reduction of a kept mesh takes in RAM at most: in this process its pieces and joins, as the mesh's faces
@@ -109,16 +113,17 @@ def reduction_ram(faces: int) -> tuple[int, int]:
 
 
 def _made(vertices: np.ndarray, faces: np.ndarray, turned: bool, target: int, held: int,
-          device: str | None) -> tuple[np.ndarray, np.ndarray, float, bool]:
+          device: str | None, stop: _Stop | None = None) -> tuple[np.ndarray, np.ndarray, float, bool]:
     """The hand-over's mesh: turned back, reduced, facing out, fitted into the cube - (vertices, faces, the cube's
     scale, whether held faces were given up because the seam did not hold). With `held` it is CPU work alone (it
-    touches neither the card nor the engine); without, the reduction runs on `device`."""
+    touches neither the card nor the engine), which `stop` ends with Cancelled; without, the reduction runs on
+    `device`."""
     began = time.perf_counter()
     if turned:
         vertices = half_turn(vertices)
     count = len(vertices)
     if held:
-        vertices, faces, kept = reduced(vertices, faces, target, held)
+        vertices, faces, kept = reduced(vertices, faces, target, held, stop)
     else:
         (vertices, faces), kept = coarsened(vertices, faces, target, device), 0
     faces = facing_out(vertices, faces)
@@ -278,7 +283,8 @@ def into_cube(vertices: np.ndarray) -> tuple[np.ndarray, float]:
     return vertices * scale, scale
 
 
-def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0) -> tuple[np.ndarray, np.ndarray, int]:
+def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0,
+            stop: _Stop | None = None) -> tuple[np.ndarray, np.ndarray, int]:
     """The mesh reduced to about `target` faces by pyfqmr on the CPU, around its first `held` faces - the given
     shape's own triangles, kept where the picture does not show it (unseen.kept) - which it leaves as they are:
     pyfqmr holds an open border, which cumesh cannot (an edge between two border points collapses to its middle), so
@@ -289,8 +295,8 @@ def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0)
     against the target and the rest gets what is left, at least a quarter of it (a given shape that fills the target
     leaves the model over it by as much). Where a seam does not come back whole, the mesh is reduced without the held
     faces (and as one where even the pieces do not join). pyfqmr runs in a process of its own (_Quadrics): a kept
-    surface of 10.7 M faces to 4 M takes about 24 s. (The vertices, the faces with the held ones first, how many are
-    held.)"""
+    surface of 10.7 M faces to 4 M takes about 24 s. `stop`, once asked, ends it with Cancelled (_Stop). (The
+    vertices, the faces with the held ones first, how many are held.)"""
     faces = np.asarray(faces)
     if held:
         faces, held = _seam_held(faces, held)
@@ -300,7 +306,7 @@ def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0)
     pinched, parts = _pieces(vertices, faces[held:])
     goals = [max(1, round((want - len(pinched)) * len(part) / max(len(faces) - held - len(pinched), 1)))
              for part in parts]
-    with _Quadrics() as quadric:
+    with _Quadrics(stop) as quadric:
         joined, out, border = _joined(vertices, [faces[:held], pinched, *parts], [None, None, *goals], quadric)
         whole = not _open_edges(out, among=border)
         if not whole and not held:
@@ -309,7 +315,7 @@ def reduced(vertices: np.ndarray, faces: np.ndarray, target: int, held: int = 0)
         print(f"[REFINE] a seam of the reduction ({held:,} kept faces, {len(parts)} pieces) did not come back "
               f"whole: the mesh is reduced {'without them' if held else 'as one'}", flush=True)
         if held:
-            return reduced(vertices, faces, target)
+            return reduced(vertices, faces, target, stop=stop)
     return joined, out, held
 
 
@@ -408,10 +414,40 @@ def _edge_keys(faces: np.ndarray, width: int) -> np.ndarray:
     return edges[:, 0] * width + edges[:, 1]
 
 
+class _Stop:
+    """A reduction's stop, asked by another thread (the runner's, on a cancel; types.FinishSteps.cancel): the helper
+    process at work is ended at once, and the reduction raises Cancelled where it next asks for a piece or was
+    waiting for one - seconds, where the reduction's end was a minute away."""
+
+    def __init__(self) -> None:
+        self._asked = threading.Event()
+        self._child: subprocess.Popen | None = None
+
+    def __call__(self) -> None:
+        self._asked.set()
+        child = self._child
+        if child is not None:
+            child.kill()
+
+    def helper(self, child: subprocess.Popen | None) -> None:
+        """The helper process a stop is to end from now on (None: none any more) - ended here where the stop was
+        asked before it started."""
+        self._child = child
+        if child is not None and self._asked.is_set():
+            child.kill()
+
+    def check(self) -> None:
+        if self._asked.is_set():
+            raise Cancelled()
+
+
 class _Quadrics:
     """pyfqmr's reductions (_quadric), one after the other, in a process of its own (quadric_worker.py), which takes
     pyfqmr's tables with it when it ends: in this process they would outlive the reduction. Where that process cannot
-    start or breaks off, the reductions run here (the log says so)."""
+    start or breaks off, the reductions run here (the log says so) - unless `stop` ended it: then Cancelled."""
+
+    def __init__(self, stop: _Stop | None = None) -> None:
+        self._stop = stop
 
     def __enter__(self) -> _Quadrics:
         try:
@@ -421,10 +457,14 @@ class _Quadrics:
         except OSError as error:
             self._child = None
             print(f"[REFINE] the reduction runs in this process ({error})", flush=True)
+        if self._stop is not None:
+            self._stop.helper(self._child)
         return self
 
     def __call__(self, vertices: np.ndarray, faces: np.ndarray, target: int) -> tuple[np.ndarray, np.ndarray]:
         child = self._child
+        if self._stop is not None:
+            self._stop.check()
         if child is None or len(faces) <= target:
             return _quadric(vertices, faces, target)
         try:
@@ -437,12 +477,16 @@ class _Quadrics:
                 raise EOFError(f"it ended with code {child.wait()}")
             return fewer_vertices, fewer_faces
         except (OSError, EOFError, ValueError) as error:
+            if self._stop is not None:
+                self._stop.check()      # (ended by the stop, not broken off)
             print(f"[REFINE] the reduction's own process broke off ({error}): it runs in this process", flush=True)
             self.__exit__()
             return _quadric(vertices, faces, target)
 
     def __exit__(self, *_: Any) -> None:
         child, self._child = self._child, None
+        if self._stop is not None:
+            self._stop.helper(None)
         if child is not None:
             for stream in (child.stdin, child.stdout):
                 try:

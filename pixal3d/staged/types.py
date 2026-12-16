@@ -190,7 +190,10 @@ class FinishSteps:
     the part's next props do, and are over before the part ends - the prop's next part sees what it would have seen
     had they run inside the part; `result` then only stores what they made, and at most one prop of a part is in its
     steps at once. `ram_bytes` and `helper_ram_bytes` are the most their CPU step may take in RAM, in this process
-    and in a helper process: the memory rules count them as taken while it runs (direct3d_memory.ram_room)."""
+    and in a helper process: the memory rules count them as taken while it runs (direct3d_memory.ram_room). A cancel
+    ends them and stores nothing of them - their prop has not reached its finish: `cancel()`, called from the GPU
+    thread, makes the CPU step under way end soon (with Cancelled, or any way it likes); without it the step runs to
+    its end first."""
     steps: list                     # [("gpu" | "cpu", Callable[[dict], None])]
     state: dict
     result: Callable[[dict], dict]
@@ -200,6 +203,7 @@ class FinishSteps:
     holds_mib: int = 0              # the most one step keeps on the card, given the room (the hook's estimate)
     ram_bytes: int = 0              # the most a part's CPU step takes in this process's RAM
     helper_ram_bytes: int = 0       # ... and in a helper process's
+    cancel: Callable[[], None] | None = None    # ends a part's CPU step under way soon (a cancel of the batch)
 
 
 @dataclass
