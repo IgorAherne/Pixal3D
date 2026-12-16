@@ -117,20 +117,26 @@ def shortfall(ctx: Any, coords: torch.Tensor, config: dict, loading: bool) -> La
     """What a stage of the tokens `coords` is foreseen to lack, or None where it fits: room on the card (card_mib); in
     RAM, its forward's page-locked bytes within what the store can lend - less what loading the stage's network will
     leave in the process where it is still to load (`loading`), so that a plan made before the load and the stage's
-    own judgement after it see the same room (ram_room: beside another prop's reduction under way, or after it). RAM
-    that looks short is looked at again once the heap this process has freed is given back (store.release_freed_ram):
-    only then, so a stage that fits pays nothing for it."""
+    own judgement after it see the same room (settled_room)."""
     tokens = coords.shape[0]
     cap, needed = card_mib(ctx), sample_mib(tokens, kernels(ctx.device), largest_window(coords, config))
     if cap is not None and needed > cap:
         return Lack("card", needed, cap)
     needed = host_bytes(config, tokens)
-    room, own = ram_room(ctx, needed, loading)
-    if needed > room and release_freed_ram():
-        room, own = ram_room(ctx, needed, loading, heap_given_back=True)
+    room, own = settled_room(ctx, needed, loading)
     if needed > room:
         return Lack("ram", needed / MIB, max(room, 0) / MIB, own)
     return None
+
+
+def settled_room(ctx: Any, needed: int, loading: bool = False) -> tuple[int, bool]:
+    """The room in RAM for a stage's `needed` page-locked bytes (ram_room), looked at again once the heap this
+    process has freed is given back to the system (store.release_freed_ram) where it looked short: only then, so a
+    stage that fits pays nothing for it. The one look of a stage's plan, of its own check and of its loan."""
+    room, own = ram_room(ctx, needed, loading)
+    if needed > room and release_freed_ram():
+        room, own = ram_room(ctx, needed, loading, heap_given_back=True)
+    return room, own
 
 
 def ram_room(ctx: Any, needed: int, loading: bool = False, heap_given_back: bool = False) -> tuple[int, bool]:
@@ -163,10 +169,12 @@ def load_ram(ctx: Any, heap_given_back: bool) -> int:
 
 
 def lend(ctx: Any, nbytes: int) -> torch.Tensor:
-    """The stage's page-locked buffer of `nbytes` (PropStore.lend_pinned), asked for once it fits beside another
-    prop's reduction under way, or after it (ram_room): the stage's network may have been loaded since its plan, and
-    the loan must not run out of memory for the overlap where it would not have without it."""
-    ram_room(ctx, nbytes)
+    """The stage's page-locked buffer of `nbytes` (PropStore.lend_pinned), asked for after the look its plan took
+    (settled_room): once it fits beside another prop's reduction under way, or after it, and with the freed heap
+    given back where it looked short. The stage's network may have been loaded again since its own check (the keep
+    step of the prop before lets it go), and the loan must not run out of memory over what that load, or a reduction
+    that has ended, left in the heap."""
+    settled_room(ctx, nbytes)
     return ctx.store.lend_pinned(nbytes)
 
 
