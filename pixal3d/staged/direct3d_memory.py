@@ -30,8 +30,10 @@ INT8_WEIGHTS_SAVED_MIB = 700                # ... less with its linears as int8 
 # The surface (marching cubes, the hole filling): the sdf and the tables that go by the faces, 115-175 a token.
 MESH_BASE_MIB = 400
 MESH_KIB_PER_TOKEN = 38.0
-# RAM: what loading a stage's network leaves in the process's heap, which the store then no longer lends.
-STAGE_LOAD_RAM_MIB = 900
+# RAM: what loading a stage's network leaves in the process's heap beside the page-locked buffers it makes (load_ram),
+# which the store then no longer lends: 110 MiB of anonymous memory under Linux; under Windows 121 the first time in a
+# process and nothing after.
+STAGE_LOAD_RAM_MIB = 128
 
 
 @dataclass(frozen=True)
@@ -131,7 +133,14 @@ def ram_room(ctx: Any, loading: bool) -> tuple[int, bool]:
     """The page-locked RAM the store can lend a stage now (PropStore.pinned_limit), less what loading its network
     will leave in the process where it is still to load."""
     room, own = ctx.store.pinned_limit()
-    return room - (STAGE_LOAD_RAM_MIB * MIB if loading else 0), own
+    return room - (load_ram(ctx) if loading else 0), own
+
+
+def load_ram(ctx: Any) -> int:
+    """Bytes of the process's own RAM that loading a stage's network will take and keep: the page-locked buffers the
+    loader and the store have still to make - each says what is due, for they are made once in a process and kept -
+    and what the load leaves in the heap beside them."""
+    return ctx.loader.staging_due() + ctx.store.slots_due() + STAGE_LOAD_RAM_MIB * MIB
 
 
 # ---- the model's counts (each one function: the engine's checks stand fakes in for them) -----------------------

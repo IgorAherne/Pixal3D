@@ -659,6 +659,15 @@ class PropStore:
         pc, share = ram_available() - RAM_FLOOR, int(ram_total() * PROCESS_RAM_SHARE) - process
         return max(0, min(pc, share)), share < pc
 
+    def slots_due(self) -> int:
+        """Bytes of RAM the store's slots will take and keep at its first want(): nothing once they are made, and
+        less by what a closed store of this process left to borrow."""
+        if self._slots is not None:
+            return 0
+        with _spare_lock:
+            spare = len(_spare.get((self._slot_bytes, self._cuda), ()))
+        return max(0, self._slot_count - spare) * self._slot_bytes
+
     def lend_pinned(self, nbytes: int) -> torch.Tensor:
         """A page-locked uint8 buffer of exactly `nbytes` for a part's own use while it runs, until give_back(buffer)
         (stats()["lent_bytes"]). Its pages are an anonymous memory map, locked as they are (cudaHostRegister): not a
